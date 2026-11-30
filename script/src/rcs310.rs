@@ -1,11 +1,6 @@
 //! Scripted RC-S310 and RC-S320 transport.
 
-use rcs310::{
-    device::Descriptor,
-    reader::ResponseWait,
-    transport::Transport,
-    wire::{self, Frame},
-};
+use rcs310::{device::Descriptor, reader::ResponseWait, transport::Transport};
 use std::{cell::RefCell, collections::VecDeque, io, rc::Rc, time::Duration};
 
 /// How the simulated reader answers one command.
@@ -105,6 +100,49 @@ impl Script {
     }
 }
 
+const ACK: [u8; 6] = [0, 0, 0xff, 0, 0xff, 0];
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn checksum(bytes: &[u8]) -> u8 {
+    bytes
+        .iter()
+        .fold(0_u8, |sum, byte| sum.wrapping_add(*byte))
+        .wrapping_neg()
+}
+
+// Independent decoder of host frames. Keeping this separate from the
+// production parser makes reader-level tests catch matching encoder/parser
+// regressions.
+fn host_command(bytes: &[u8]) -> io::Result<(u8, &[u8])> {
+    if bytes == ACK {
+        return Err(invalid("host sent an acknowledgement"));
+    }
+    if bytes.get(..3) != Some(&[0, 0, 0xff]) {
+        return Err(invalid("host frame preamble"));
+    }
+    let Some(&[length, length_checksum]) = bytes.get(3..5) else {
+        return Err(invalid("host frame length"));
+    };
+    if length.wrapping_add(length_checksum) != 0 {
+        return Err(invalid("host frame length checksum"));
+    }
+    let total = usize::from(length) + 7;
+    if bytes.len() != total || bytes.last() != Some(&0) {
+        return Err(invalid("host frame length or postamble"));
+    }
+    let payload = &bytes[5..bytes.len() - 2];
+    let Some((&command, args)) = payload.split_first() else {
+        return Err(invalid("host frame command"));
+    };
+    if checksum(payload) != bytes[bytes.len() - 2] {
+        return Err(invalid("host frame data checksum"));
+    }
+    Ok((command, args))
+}
+
 // Independent frame oracle for the simulated reader.
 fn reader_frame(data: &[u8]) -> io::Result<Vec<u8>> {
     let length = u8::try_from(data.len())
@@ -125,8 +163,6 @@ fn response(command: u8, data: &[u8]) -> io::Result<Vec<u8>> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "response command overflow"))?;
     reader_frame(&[&[response], data].concat())
 }
-
-const ACK: [u8; 6] = [0, 0, 0xff, 0, 0xff, 0];
 
 impl Transport for Script {
     type Error = io::Error;
@@ -149,14 +185,7 @@ impl Transport for Script {
             self.input.is_empty(),
             "new command before consuming or discarding the preceding reply"
         );
-        let Frame::Data { command, data } = wire::parse(bytes)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
-        else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "host sent a non-command frame",
-            ));
-        };
+        let (command, data) = host_command(bytes)?;
         let step = self.steps.pop_front().ok_or_else(|| {
             io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected reader command")
         })?;
@@ -265,4 +294,27 @@ pub fn polling_reply() -> Vec<u8> {
 /// A 100 ms card wait.
 pub fn wait() -> Option<ResponseWait> {
     ResponseWait::new(Duration::from_millis(100))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error;
+
+    #[test]
+    fn host_decoder_accepts_commands_and_rejects_ack() -> Result<(), Box<dyn Error>> {
+        let frame = rcs310::wire::encode(0x5c, &[1, 2, 3])?;
+        assert_eq!(host_command(&frame)?, (0x5c, &[1, 2, 3][..]));
+        assert!(host_command(&ACK).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn host_decoder_rejects_corrupted_frames() -> Result<(), Box<dyn Error>> {
+        let mut frame = rcs310::wire::encode(0x5c, &[1, 2, 3])?;
+        let checksum = frame.len() - 2;
+        frame[checksum] ^= 1;
+        assert!(host_command(&frame).is_err());
+        Ok(())
+    }
 }

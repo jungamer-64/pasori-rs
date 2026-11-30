@@ -447,181 +447,21 @@ impl PreparedExchange<'_, '_> {
         let Self {
             session,
             apdu,
-            mut number,
+            number,
         } = self;
-        let mut progress = Progress::default();
-        let mut output = Vec::new();
-        let mut channel = match setup {
-            Ok(channel) => channel,
-            Err(error) => {
-                return Err(Error {
-                    cause: Cause::Preparation(error),
-                    progress,
-                    partial_response: output,
-                });
-            }
-        };
-        let capacity = session.capacity();
-        let first_end = apdu.len().min(session.first_capacity());
-        let mut phase = Phase::Sending {
-            end: first_end,
-            more: first_end < apdu.len(),
-        };
-        let mut last_i = session.first_i_block(
-            2 | number | if first_end < apdu.len() { 0x10 } else { 0 },
-            &apdu[..first_end],
-        );
-        let mut outbound = Outbound::Information;
-        let mut wait = session.wait;
-        let mut extensions = 0;
-        let mut retransmissions = 0;
-        let result = (|| -> Result<(), Cause<E>> {
-            loop {
-                if progress.frames == MAX_FRAMES {
-                    return Err(Cause::Budget(Budget::Frames));
-                }
-                progress.frames += 1;
-                if let Phase::Sending { end, .. } = phase {
-                    progress.attempted_application_bytes = end;
-                }
-                let transfer = match outbound {
-                    Outbound::Information => transmit(&mut channel, &last_i, wait),
-                    Outbound::Acknowledge => {
-                        transmit(&mut channel, &session.frame(0xa2 | number, &[]), wait)
-                    }
-                    Outbound::RequestRetransmission => {
-                        transmit(&mut channel, &session.frame(0xb2 | number, &[]), wait)
-                    }
-                    Outbound::WaitExtension(multiplier) => {
-                        transmit(&mut channel, &session.frame(0xf2, &[multiplier]), wait)
-                    }
-                };
-                let response = match transfer {
-                    Ok(Reply::Block(response)) => response,
-                    Ok(Reply::Silence) => {
-                        if retransmissions == MAX_RETRANSMISSIONS {
-                            return Err(Cause::RecoveryExhausted);
-                        }
-                        retransmissions += 1;
-                        outbound = match phase {
-                            Phase::Sending { .. } => Outbound::RequestRetransmission,
-                            Phase::Receiving { .. } => Outbound::Acknowledge,
-                        };
-                        wait = session.wait;
-                        continue;
-                    }
-                    Err(error) => return Err(Cause::Transport(error)),
-                };
-                wait = session.wait;
-                let (pcb, body) = session
-                    .split_block(&response)
-                    .map_err(Cause::InvalidBlock)?;
-                match pcb & 0xf7 {
-                    0xf2 => {
-                        if body.len() != 1 || !(1..=59).contains(&(body[0] & 0x3f)) {
-                            return Err(Cause::InvalidBlock("WTX multiplier"));
-                        }
-                        if extensions == MAX_WTX {
-                            return Err(Cause::Budget(Budget::WaitExtensions));
-                        }
-                        extensions += 1;
-                        let multiplier = body[0] & 0x3f;
-                        // Apply FWT_MAX in the same guarded reader units as the base wait.
-                        wait = (session.wait * u32::from(multiplier)).min(MAX_BLOCK_WAIT);
-                        outbound = Outbound::WaitExtension(multiplier);
-                    }
-                    0xc2 => return Err(Cause::Deselected),
-                    0xb2 | 0xb3 => return Err(Cause::InvalidBlock("R-NAK from card")),
-                    0xa2 | 0xa3 => {
-                        if !body.is_empty() {
-                            return Err(Cause::InvalidBlock("R-block data"));
-                        }
-                        let Phase::Sending { end, more } = phase else {
-                            return Err(Cause::InvalidBlock("R-block during response"));
-                        };
-                        if pcb & 1 == number {
-                            if !more {
-                                return Err(Cause::InvalidBlock("R-ACK without command chaining"));
-                            }
-                            progress.acknowledged_application_bytes = end;
-                            retransmissions = 0;
-                            number ^= 1;
-                            let next_end = (end + capacity).min(apdu.len());
-                            phase = Phase::Sending {
-                                end: next_end,
-                                more: next_end < apdu.len(),
-                            };
-                            last_i = session.frame(
-                                2 | number | if next_end < apdu.len() { 0x10 } else { 0 },
-                                &apdu[end..next_end],
-                            );
-                            outbound = Outbound::Information;
-                        } else {
-                            // An unchained I-block may be repeated only when the
-                            // card responds to our RF timeout recovery request.
-                            if first_end == apdu.len()
-                                && !matches!(outbound, Outbound::RequestRetransmission)
-                            {
-                                return Err(Cause::InvalidBlock("R-ACK for unchained command"));
-                            }
-                            if retransmissions == MAX_RETRANSMISSIONS {
-                                return Err(Cause::Budget(Budget::Retransmissions));
-                            }
-                            retransmissions += 1;
-                            outbound = Outbound::Information;
-                        }
-                    }
-                    0x02 | 0x03 | 0x06 | 0x07 | 0x12 | 0x13 | 0x16 | 0x17 => {
-                        if let Phase::Sending { more: true, .. } = phase {
-                            return Err(Cause::InvalidBlock(
-                                "response before command chain completed",
-                            ));
-                        }
-                        let duplicate = pcb & 1 != number;
-                        let first = match (phase, duplicate) {
-                            (Phase::Sending { .. }, false) => true,
-                            (Phase::Sending { .. }, true) => {
-                                return Err(Cause::InvalidBlock("I-block number"));
-                            }
-                            (Phase::Receiving { previous_was_first }, true) => previous_was_first,
-                            (Phase::Receiving { .. }, false) => false,
-                        };
-                        let expected_nad = session.nad.filter(|_| first).map(NodeAddress::reply);
-                        let body = match (expected_nad, pcb & 4 != 0, body) {
-                            (Some(expected), true, [actual, rest @ ..]) if *actual == expected => {
-                                rest
-                            }
-                            (None, false, body) => body,
-                            _ => return Err(Cause::InvalidBlock("NAD presence or address")),
-                        };
-                        if duplicate {
-                            if retransmissions == MAX_RETRANSMISSIONS {
-                                return Err(Cause::Budget(Budget::Retransmissions));
-                            }
-                            retransmissions += 1;
-                            outbound = Outbound::Acknowledge;
-                            continue;
-                        }
-                        progress.acknowledged_application_bytes = apdu.len();
-                        if output.len() + body.len() > MAX_RESPONSE {
-                            return Err(Cause::Budget(Budget::ResponseBytes));
-                        }
-                        output.extend_from_slice(body);
-                        progress.received_application_bytes = output.len();
-                        retransmissions = 0;
-                        number ^= 1;
-                        if pcb & 0x10 == 0 {
-                            return Ok(());
-                        }
-                        phase = Phase::Receiving {
-                            previous_was_first: first,
-                        };
-                        outbound = Outbound::Acknowledge;
-                    }
-                    _ => return Err(Cause::InvalidBlock("PCB")),
-                }
-            }
-        })();
+        let mut channel = setup.map_err(|error| Error {
+            cause: Cause::Preparation(error),
+            progress: Progress::default(),
+            partial_response: Vec::new(),
+        })?;
+        let mut exchange = ExchangeState::new(session, apdu, number);
+        let result = exchange.run(&mut channel, &mut transmit);
+        let ExchangeState {
+            number,
+            progress,
+            output,
+            ..
+        } = exchange;
         match result {
             Ok(()) => {
                 session.state = State::Active(number);
@@ -633,6 +473,225 @@ impl PreparedExchange<'_, '_> {
                 partial_response: output,
             }),
         }
+    }
+}
+
+struct ExchangeState<'s, 'a> {
+    session: &'s Session,
+    apdu: &'a [u8],
+    first_end: usize,
+    capacity: usize,
+    number: u8,
+    phase: Phase,
+    last_i: Vec<u8>,
+    outbound: Outbound,
+    wait: Duration,
+    extensions: usize,
+    retransmissions: usize,
+    progress: Progress,
+    output: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExchangeOutcome {
+    Continue,
+    Complete,
+}
+
+impl<'s, 'a> ExchangeState<'s, 'a> {
+    fn new(session: &'s Session, apdu: &'a [u8], number: u8) -> Self {
+        let capacity = session.capacity();
+        let first_end = apdu.len().min(session.first_capacity());
+        Self {
+            session,
+            apdu,
+            first_end,
+            capacity,
+            number,
+            phase: Phase::Sending {
+                end: first_end,
+                more: first_end < apdu.len(),
+            },
+            last_i: session.first_i_block(
+                2 | number | if first_end < apdu.len() { 0x10 } else { 0 },
+                &apdu[..first_end],
+            ),
+            outbound: Outbound::Information,
+            wait: session.wait,
+            extensions: 0,
+            retransmissions: 0,
+            progress: Progress::default(),
+            output: Vec::new(),
+        }
+    }
+
+    fn run<C, E>(
+        &mut self,
+        channel: &mut C,
+        transmit: &mut impl FnMut(&mut C, &[u8], Duration) -> Result<Reply, E>,
+    ) -> Result<(), Cause<E>> {
+        loop {
+            if self.progress.frames == MAX_FRAMES {
+                return Err(Cause::Budget(Budget::Frames));
+            }
+            self.progress.frames += 1;
+            if let Phase::Sending { end, .. } = self.phase {
+                self.progress.attempted_application_bytes = end;
+            }
+            let transfer = match self.outbound {
+                Outbound::Information => transmit(channel, &self.last_i, self.wait),
+                Outbound::Acknowledge => {
+                    let frame = self.session.frame(0xa2 | self.number, &[]);
+                    transmit(channel, &frame, self.wait)
+                }
+                Outbound::RequestRetransmission => {
+                    let frame = self.session.frame(0xb2 | self.number, &[]);
+                    transmit(channel, &frame, self.wait)
+                }
+                Outbound::WaitExtension(multiplier) => {
+                    let frame = self.session.frame(0xf2, &[multiplier]);
+                    transmit(channel, &frame, self.wait)
+                }
+            };
+            let response = match transfer {
+                Ok(Reply::Block(response)) => response,
+                Ok(Reply::Silence) => {
+                    if self.retransmissions == MAX_RETRANSMISSIONS {
+                        return Err(Cause::RecoveryExhausted);
+                    }
+                    self.retransmissions += 1;
+                    self.outbound = match self.phase {
+                        Phase::Sending { .. } => Outbound::RequestRetransmission,
+                        Phase::Receiving { .. } => Outbound::Acknowledge,
+                    };
+                    self.wait = self.session.wait;
+                    continue;
+                }
+                Err(error) => return Err(Cause::Transport(error)),
+            };
+            self.wait = self.session.wait;
+            if self.process_response(&response)? == ExchangeOutcome::Complete {
+                return Ok(());
+            }
+        }
+    }
+
+    fn process_response<E>(&mut self, response: &[u8]) -> Result<ExchangeOutcome, Cause<E>> {
+        let (pcb, body) = self
+            .session
+            .split_block(response)
+            .map_err(Cause::InvalidBlock)?;
+        match pcb & 0xf7 {
+            0xf2 => {
+                if body.len() != 1 || !(1..=59).contains(&(body[0] & 0x3f)) {
+                    return Err(Cause::InvalidBlock("WTX multiplier"));
+                }
+                if self.extensions == MAX_WTX {
+                    return Err(Cause::Budget(Budget::WaitExtensions));
+                }
+                self.extensions += 1;
+                let multiplier = body[0] & 0x3f;
+                // Apply FWT_MAX in the same guarded reader units as the base wait.
+                self.wait = (self.session.wait * u32::from(multiplier)).min(MAX_BLOCK_WAIT);
+                self.outbound = Outbound::WaitExtension(multiplier);
+            }
+            0xc2 => return Err(Cause::Deselected),
+            0xb2 | 0xb3 => return Err(Cause::InvalidBlock("R-NAK from card")),
+            0xa2 | 0xa3 => self.process_r_block(pcb, body)?,
+            0x02 | 0x03 | 0x06 | 0x07 | 0x12 | 0x13 | 0x16 | 0x17 => {
+                return self.process_i_block(pcb, body);
+            }
+            _ => return Err(Cause::InvalidBlock("PCB")),
+        }
+        Ok(ExchangeOutcome::Continue)
+    }
+
+    fn process_r_block<E>(&mut self, pcb: u8, body: &[u8]) -> Result<(), Cause<E>> {
+        if !body.is_empty() {
+            return Err(Cause::InvalidBlock("R-block data"));
+        }
+        let Phase::Sending { end, more } = self.phase else {
+            return Err(Cause::InvalidBlock("R-block during response"));
+        };
+        if pcb & 1 == self.number {
+            if !more {
+                return Err(Cause::InvalidBlock("R-ACK without command chaining"));
+            }
+            self.progress.acknowledged_application_bytes = end;
+            self.retransmissions = 0;
+            self.number ^= 1;
+            let next_end = (end + self.capacity).min(self.apdu.len());
+            self.phase = Phase::Sending {
+                end: next_end,
+                more: next_end < self.apdu.len(),
+            };
+            self.last_i = self.session.frame(
+                2 | self.number | if next_end < self.apdu.len() { 0x10 } else { 0 },
+                &self.apdu[end..next_end],
+            );
+            self.outbound = Outbound::Information;
+        } else {
+            // An unchained I-block may be repeated only when the card responds
+            // to our RF timeout recovery request.
+            if self.first_end == self.apdu.len()
+                && !matches!(self.outbound, Outbound::RequestRetransmission)
+            {
+                return Err(Cause::InvalidBlock("R-ACK for unchained command"));
+            }
+            if self.retransmissions == MAX_RETRANSMISSIONS {
+                return Err(Cause::Budget(Budget::Retransmissions));
+            }
+            self.retransmissions += 1;
+            self.outbound = Outbound::Information;
+        }
+        Ok(())
+    }
+
+    fn process_i_block<E>(&mut self, pcb: u8, body: &[u8]) -> Result<ExchangeOutcome, Cause<E>> {
+        if let Phase::Sending { more: true, .. } = self.phase {
+            return Err(Cause::InvalidBlock(
+                "response before command chain completed",
+            ));
+        }
+        let duplicate = pcb & 1 != self.number;
+        let first = match (self.phase, duplicate) {
+            (Phase::Sending { .. }, false) => true,
+            (Phase::Sending { .. }, true) => {
+                return Err(Cause::InvalidBlock("I-block number"));
+            }
+            (Phase::Receiving { previous_was_first }, true) => previous_was_first,
+            (Phase::Receiving { .. }, false) => false,
+        };
+        let expected_nad = self.session.nad.filter(|_| first).map(NodeAddress::reply);
+        let body = match (expected_nad, pcb & 4 != 0, body) {
+            (Some(expected), true, [actual, rest @ ..]) if *actual == expected => rest,
+            (None, false, body) => body,
+            _ => return Err(Cause::InvalidBlock("NAD presence or address")),
+        };
+        if duplicate {
+            if self.retransmissions == MAX_RETRANSMISSIONS {
+                return Err(Cause::Budget(Budget::Retransmissions));
+            }
+            self.retransmissions += 1;
+            self.outbound = Outbound::Acknowledge;
+            return Ok(ExchangeOutcome::Continue);
+        }
+        self.progress.acknowledged_application_bytes = self.apdu.len();
+        if self.output.len() + body.len() > MAX_RESPONSE {
+            return Err(Cause::Budget(Budget::ResponseBytes));
+        }
+        self.output.extend_from_slice(body);
+        self.progress.received_application_bytes = self.output.len();
+        self.retransmissions = 0;
+        self.number ^= 1;
+        if pcb & 0x10 == 0 {
+            return Ok(ExchangeOutcome::Complete);
+        }
+        self.phase = Phase::Receiving {
+            previous_was_first: first,
+        };
+        self.outbound = Outbound::Acknowledge;
+        Ok(ExchangeOutcome::Continue)
     }
 }
 

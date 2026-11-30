@@ -621,15 +621,27 @@ pub(crate) fn block_interval(
     millis(u32::try_from(wait).unwrap_or(u32::MAX))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WaitMode {
+    Normal,
+    DirectionSwitch,
+}
+
+impl WaitMode {
+    const fn is_direction_switch(self) -> bool {
+        matches!(self, Self::DirectionSwitch)
+    }
+}
+
 /// Wait before starting to send (`IVb`), from the length of the frame last
-/// received and the frame about to be sent. `switching` applies when both
-/// this burst and the peer's last burst carry no data.
+/// received and the frame about to be sent. Direction-switch timing applies
+/// when both this burst and the peer's last burst carry no data.
 pub(crate) fn send_wait(
     received: u32,
     next: u32,
     local: &LocalParameters,
     peer: &Parameters,
-    switching: bool,
+    mode: WaitMode,
 ) -> Duration {
     if peer.rf_bit_rate == 0 || peer.frame_interval > 1_000_000 {
         return Duration::ZERO;
@@ -638,18 +650,18 @@ pub(crate) fn send_wait(
         + u64::from(host_send(received, &local.wire))
         + u64::from(host_receive(next, local));
     let interval = u64::from(peer.frame_interval);
-    if switching && interval <= spent + u64::from(local.wire.direction_switch) {
+    if mode.is_direction_switch() && interval <= spent + u64::from(local.wire.direction_switch) {
         return millis(local.wire.direction_switch);
     }
     millis(u32::try_from(interval.saturating_sub(spent)).unwrap_or(u32::MAX))
 }
 
 /// Wait for the peer's next frame (`TOb` without the Sony driver's random
-/// extension). `switching` applies after a burst without data.
+/// extension). Direction-switch timing applies after a burst without data.
 pub(crate) fn receive_timeout(
     local: &LocalParameters,
     peer: &Parameters,
-    switching: bool,
+    mode: WaitMode,
 ) -> Duration {
     let own = frame_bytes(usize::from(local.wire.block_bytes));
     let theirs = frame_bytes(usize::from(peer.block_bytes));
@@ -660,7 +672,7 @@ pub(crate) fn receive_timeout(
         + 2 * u64::from(local.wire.frame_processing)
         + u64::from(host_send(theirs, peer))
         + 2 * u64::from(peer.frame_processing);
-    if switching {
+    if mode.is_direction_switch() {
         total += u64::from(peer.direction_switch);
     }
     let floor = (3 * u64::from(local.wire.frame_interval)).div_ceil(2);
@@ -769,23 +781,66 @@ pub(crate) struct SendWindow {
 #[derive(Debug)]
 pub(crate) struct Burst {
     pub(crate) carried: usize,
-    /// The burst consists of one switch without data.
-    pub(crate) empty: bool,
+    pub(crate) mode: BurstMode,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BurstMode {
+    Data,
+    Empty,
+}
+
+impl BurstMode {
+    pub(crate) const fn is_empty(self) -> bool {
+        matches!(self, Self::Empty)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PeerSwitch {
+    Ready,
+    Busy,
+    Empty,
+    BusyEmpty,
+}
+
+impl PeerSwitch {
+    pub(crate) const fn allows_data(self) -> bool {
+        matches!(self, Self::Ready | Self::Empty)
+    }
+
+    pub(crate) const fn requires_direction_switch(self) -> bool {
+        matches!(self, Self::Empty | Self::BusyEmpty)
+    }
+
+    pub(crate) const fn from_switch(busy: bool, empty: bool) -> Self {
+        match (busy, empty) {
+            (false, false) => Self::Ready,
+            (true, false) => Self::Busy,
+            (false, true) => Self::Empty,
+            (true, true) => Self::BusyEmpty,
+        }
+    }
 }
 
 impl SendWindow {
     /// Build the next burst from `data` for a peer with `peer` parameters.
-    /// `send_data` is false while the peer reported short receive space.
-    pub(crate) fn build(&mut self, data: &[u8], peer: &Parameters, send_data: bool) -> Burst {
+    /// A busy peer receives an empty switch until it reports space again.
+    pub(crate) fn build(
+        &mut self,
+        data: &[u8],
+        peer: &Parameters,
+        peer_switch: PeerSwitch,
+    ) -> Burst {
         self.blocks.clear();
         let chunk = usize::from(peer.block_bytes) - MESSAGE_HEADER;
-        let data = if send_data { data } else { &[] };
+        let data = if peer_switch.allows_data() { data } else { &[] };
         let pieces: Vec<&[u8]> = data.chunks(chunk).take(usize::from(peer.blocks)).collect();
         if pieces.is_empty() {
             self.blocks.push(message(Kind::Switch, self.base, &[]));
             return Burst {
                 carried: 0,
-                empty: true,
+                mode: BurstMode::Empty,
             };
         }
         let last = pieces.len() - 1;
@@ -803,7 +858,7 @@ impl SendWindow {
         }
         Burst {
             carried,
-            empty: false,
+            mode: BurstMode::Data,
         }
     }
 
@@ -931,14 +986,20 @@ mod tests {
         // TOb: 100000 + H(254) + 2 RF(254) + 2*2*3500 + H(254), floor 30000.
         // H(254) = ceil(8e6 * 268 / 230400) = 9306; RF(254) = ceil(8e6*265/423750) = 5003.
         assert_eq!(
-            receive_timeout(&a, &peer, false),
+            receive_timeout(&a, &peer, WaitMode::Normal),
             Duration::from_millis(u64::from(
                 (100_000u32 + 9306 * 2 + 5003 * 2 + 14_000).div_ceil(1000)
             ))
         );
         // IVb with the frame interval below the transfer time is zero.
-        assert_eq!(send_wait(254, 254, &a, &peer, false), Duration::ZERO);
-        assert_eq!(send_wait(8, 8, &a, &peer, true), Duration::from_millis(200));
+        assert_eq!(
+            send_wait(254, 254, &a, &peer, WaitMode::Normal),
+            Duration::ZERO
+        );
+        assert_eq!(
+            send_wait(8, 8, &a, &peer, WaitMode::DirectionSwitch),
+            Duration::from_millis(200)
+        );
         // IVa: 20000 + H(254) + 3500 + RF(254) - Hr(254); Hr = ceil(8e6*269/230400) = 9341.
         assert_eq!(
             block_interval(254, 254, &a, &peer),
@@ -1001,7 +1062,7 @@ mod tests {
         peer.blocks = 2;
         let mut window = SendWindow::default();
         let data = vec![7; 300];
-        let burst = window.build(&data, &peer, true);
+        let burst = window.build(&data, &peer, PeerSwitch::Ready);
         assert_eq!(burst.carried, 250);
         assert_eq!(window.messages().len(), 2);
         assert_eq!(window.messages()[0][..3], [2, 0, 0]);
@@ -1009,8 +1070,8 @@ mod tests {
         assert_eq!(window.resend(1).map(|m| m[0]), Some(6));
         assert_eq!(window.resend(2), None);
         window.acknowledge();
-        let burst = window.build(&data, &peer, false);
-        assert!(burst.empty);
+        let burst = window.build(&data, &peer, PeerSwitch::Busy);
+        assert_eq!(burst.mode, BurstMode::Empty);
         assert_eq!(window.messages(), [vec![3, 0, 2]]);
     }
 }

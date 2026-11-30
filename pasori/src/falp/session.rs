@@ -1,6 +1,6 @@
 use super::{
-    Gaps, Kind, LocalParameters, MAX_APPLICATION_ID_BYTES, Message, Parameters, Pdu, Profile,
-    RF_212, RF_424, Reason, ReceiveWindow, SendWindow,
+    BurstMode, Gaps, Kind, LocalParameters, MAX_APPLICATION_ID_BYTES, Message, Parameters, Pdu,
+    PeerSwitch, Profile, RF_212, RF_424, Reason, ReceiveWindow, SendWindow, WaitMode,
 };
 use crate::{falp, felica::Card};
 use alloc::vec::Vec;
@@ -220,10 +220,8 @@ pub struct FalpLink<'a, T: Transport> {
     peer: Parameters,
     send: SendWindow,
     receive: ReceiveWindow,
-    /// The peer's last switch reported short receive space.
-    peer_busy: bool,
-    /// The peer's last burst carried no data.
-    peer_empty: bool,
+    /// The peer's last switch and its receive-space state.
+    peer_switch: PeerSwitch,
     /// Frame bytes of the last received data packet.
     last_received: u32,
     open: bool,
@@ -477,8 +475,7 @@ impl<'a, T: Transport> FalpLink<'a, T> {
             peer,
             send: SendWindow::default(),
             receive: ReceiveWindow::new(local.wire.blocks),
-            peer_busy: false,
-            peer_empty: false,
+            peer_switch: PeerSwitch::Ready,
             last_received: 0,
             open: true,
         }
@@ -495,11 +492,11 @@ impl<'a, T: Transport> FalpLink<'a, T> {
             return Err(FalpError::Unavailable);
         }
         self.open = false;
-        let burst = self.send.build(data, &self.peer, !self.peer_busy);
+        let burst = self.send.build(data, &self.peer, self.peer_switch);
         let mut delivered = false;
         let result = self
-            .send_burst(burst.empty)
-            .and_then(|()| self.await_peer(burst.empty, &mut delivered));
+            .send_burst(burst.mode)
+            .and_then(|()| self.await_peer(burst.mode, &mut delivered));
         match result {
             Ok(received) => {
                 self.open = true;
@@ -531,7 +528,7 @@ impl<'a, T: Transport> FalpLink<'a, T> {
                 falp::frame_bytes(5),
                 &self.local,
                 &self.peer,
-                false,
+                WaitMode::Normal,
             );
             self.link.wait(wait);
             let message = falp::farewell(Reason::NORMAL);
@@ -551,16 +548,20 @@ impl<'a, T: Transport> FalpLink<'a, T> {
         self.link.send(&falp::data_packet(self.port, message))
     }
 
-    fn send_burst(&mut self, empty: bool) -> Result<(), TurnEnd<T::Error>> {
+    fn send_burst(&mut self, mode: BurstMode) -> Result<(), TurnEnd<T::Error>> {
         let messages: Vec<Vec<u8>> = self.send.messages().to_vec();
         let first = messages.first().map_or(0, |m| falp::frame_bytes(m.len()));
-        let switching = empty && self.peer_empty;
+        let wait_mode = if mode.is_empty() && self.peer_switch.requires_direction_switch() {
+            WaitMode::DirectionSwitch
+        } else {
+            WaitMode::Normal
+        };
         let wait = falp::send_wait(
             self.last_received,
             first,
             &self.local,
             &self.peer,
-            switching,
+            wait_mode,
         );
         self.link.wait(wait);
         let mut previous: Option<u32> = None;
@@ -634,13 +635,18 @@ impl<'a, T: Transport> FalpLink<'a, T> {
     /// repeating this side's last block when it does not answer.
     fn await_peer(
         &mut self,
-        empty: bool,
+        mode: BurstMode,
         delivered: &mut bool,
     ) -> Result<Vec<u8>, TurnEnd<T::Error>> {
         let mut attempts = ATTEMPTS;
         let mut repeated: Option<Vec<u8>> = None;
         loop {
-            let wait = falp::receive_timeout(&self.local, &self.peer, empty);
+            let wait_mode = if mode.is_empty() {
+                WaitMode::DirectionSwitch
+            } else {
+                WaitMode::Normal
+            };
+            let wait = falp::receive_timeout(&self.local, &self.peer, wait_mode);
             let bytes = match self.next_message(wait)? {
                 Incoming::Timeout => {
                     attempts -= 1;
@@ -676,7 +682,7 @@ impl<'a, T: Transport> FalpLink<'a, T> {
                         falp::frame_bytes(block.len()),
                         &self.local,
                         &self.peer,
-                        false,
+                        WaitMode::Normal,
                     );
                     self.link.wait(wait);
                     self.send_packet(&block)?;
@@ -710,8 +716,10 @@ impl<'a, T: Transport> FalpLink<'a, T> {
                         return self.violation(Reason::WINDOW);
                     }
                     if message.kind != Kind::Data {
-                        self.peer_busy = message.kind == Kind::SwitchBusy;
-                        self.peer_empty = message.body().is_empty();
+                        self.peer_switch = PeerSwitch::from_switch(
+                            message.kind == Kind::SwitchBusy,
+                            message.body().is_empty(),
+                        );
                         return self.complete_burst();
                     }
                 }
@@ -744,14 +752,14 @@ impl<'a, T: Transport> FalpLink<'a, T> {
                     falp::frame_bytes(request.len()),
                     &self.local,
                     &self.peer,
-                    false,
+                    WaitMode::Normal,
                 );
                 self.link.wait(wait);
             }
             self.send_packet(&request)?;
             wait_first = true;
             let bytes = loop {
-                let wait = falp::receive_timeout(&self.local, &self.peer, false);
+                let wait = falp::receive_timeout(&self.local, &self.peer, WaitMode::Normal);
                 match self.next_message(wait)? {
                     Incoming::Timeout => {
                         attempts -= 1;

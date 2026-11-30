@@ -4,9 +4,10 @@ use felica_packet::{PollRequest, PollRequestError};
 use rcs956::{
     reader::{RfTimeout, TimeoutRange},
     transport::Transport,
-    wire::{self, Direction, Frame},
 };
 use std::{cell::RefCell, collections::VecDeque, io, rc::Rc, time::Duration};
+
+const ACK: [u8; 6] = [0, 0, 0xff, 0, 0xff, 0];
 
 /// One host frame the reader receives.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -117,6 +118,68 @@ impl Script {
     }
 }
 
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn checksum(bytes: &[u8]) -> u8 {
+    bytes
+        .iter()
+        .fold(0_u8, |sum, byte| sum.wrapping_add(*byte))
+        .wrapping_neg()
+}
+
+// Independent decoder of host frames. Keeping this separate from the
+// production parser makes reader-level tests catch matching encoder/parser
+// regressions.
+fn host_frame(bytes: &[u8]) -> io::Result<Request> {
+    if bytes == ACK {
+        return Ok(Request::HostAck);
+    }
+    if bytes.get(..3) != Some(&[0, 0, 0xff]) {
+        return Err(invalid("host frame preamble"));
+    }
+    let (payload_length, payload_start) = match bytes.get(3..5) {
+        Some(&[0xff, 0xff]) => {
+            let Some(&[high, low, length_checksum]) = bytes.get(5..8) else {
+                return Err(invalid("host frame length"));
+            };
+            if low.wrapping_add(high).wrapping_add(length_checksum) != 0 {
+                return Err(invalid("host frame length checksum"));
+            }
+            (usize::from(u16::from_be_bytes([high, low])), 8)
+        }
+        Some(&[length, length_checksum]) => {
+            if length.wrapping_add(length_checksum) != 0 {
+                return Err(invalid("host frame length checksum"));
+            }
+            (usize::from(length), 5)
+        }
+        _ => return Err(invalid("host frame length")),
+    };
+    let total = payload_start + payload_length + 2;
+    if bytes.len() != total {
+        return Err(invalid("host frame length"));
+    }
+    if bytes.last() != Some(&0) {
+        return Err(invalid("host frame postamble"));
+    }
+    let payload = &bytes[payload_start..bytes.len() - 2];
+    let Some((&direction, rest)) = payload.split_first() else {
+        return Err(invalid("host frame payload"));
+    };
+    if direction != 0xd4 {
+        return Err(invalid("host frame direction"));
+    }
+    let Some((&command, args)) = rest.split_first() else {
+        return Err(invalid("host frame command"));
+    };
+    if checksum(payload) != bytes[bytes.len() - 2] {
+        return Err(invalid("host frame data checksum"));
+    }
+    Ok(Request::Command(command, args.to_vec()))
+}
+
 // Independent response-frame oracle for the simulated reader.
 fn reader_response(cc: u8, data: &[u8]) -> io::Result<Vec<u8>> {
     let length = u16::try_from(data.len() + 2)
@@ -157,18 +220,7 @@ impl Transport for Script {
             self.input.is_empty(),
             "new command before consuming the preceding reply"
         );
-        let actual = match wire::parse(bytes, Direction::Host)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
-        {
-            Frame::Ack => Request::HostAck,
-            Frame::Data { command, data } => Request::Command(command, data.to_vec()),
-            other => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unexpected host frame {other:?}"),
-                ));
-            }
-        };
+        let actual = host_frame(bytes)?;
         let step = self.steps.pop_front().ok_or_else(|| {
             io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected reader command")
         })?;
@@ -184,27 +236,27 @@ impl Transport for Script {
                         io::Error::new(io::ErrorKind::InvalidInput, "response command overflow")
                     })?;
                     self.input.push_back(Input::Bytes(
-                        [wire::ACK.to_vec(), reader_response(response_cc, &data)?].concat(),
+                        [ACK.to_vec(), reader_response(response_cc, &data)?].concat(),
                     ));
                 }
                 Answer::LostAfterAck => {
-                    self.input.push_back(Input::Bytes(wire::ACK.to_vec()));
+                    self.input.push_back(Input::Bytes(ACK.to_vec()));
                     self.input.push_back(Input::Timeout);
                 }
                 Answer::LostAck => self.input.push_back(Input::Silence),
                 Answer::SilenceAfterAck => {
-                    self.input.push_back(Input::Bytes(wire::ACK.to_vec()));
+                    self.input.push_back(Input::Bytes(ACK.to_vec()));
                     self.input.push_back(Input::Silence);
                 }
                 Answer::ReadError(kind) => {
-                    self.input.push_back(Input::Bytes(wire::ACK.to_vec()));
+                    self.input.push_back(Input::Bytes(ACK.to_vec()));
                     self.input.push_back(Input::Error(kind));
                 }
                 Answer::Late(delay, data) => {
                     let response_cc = cc.checked_add(1).ok_or_else(|| {
                         io::Error::new(io::ErrorKind::InvalidInput, "response command overflow")
                     })?;
-                    self.input.push_back(Input::Bytes(wire::ACK.to_vec()));
+                    self.input.push_back(Input::Bytes(ACK.to_vec()));
                     self.input
                         .push_back(Input::Late(delay, reader_response(response_cc, &data)?));
                 }
@@ -402,4 +454,32 @@ pub fn type_a_response(target: u8) -> Vec<u8> {
 /// InListPassiveTarget reply for one ISO-DEP NFC-B card with its ATTRIB response.
 pub fn type_b_response() -> Vec<u8> {
     vec![1, 9, 0x50, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0x51, 0x40, 1, 0]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error;
+
+    #[test]
+    fn host_decoder_accepts_normal_and_extended_frames() -> Result<(), Box<dyn Error>> {
+        let normal = rcs956::wire::encode(0x12, &[1, 2, 3])?;
+        assert_eq!(host_frame(&normal)?, Request::Command(0x12, vec![1, 2, 3]));
+        let extended = rcs956::wire::encode(0x34, &[0x55; 254])?;
+        assert_eq!(
+            host_frame(&extended)?,
+            Request::Command(0x34, vec![0x55; 254])
+        );
+        assert_eq!(host_frame(&ACK)?, Request::HostAck);
+        Ok(())
+    }
+
+    #[test]
+    fn host_decoder_rejects_corrupted_frames() -> Result<(), Box<dyn Error>> {
+        let mut frame = rcs956::wire::encode(0x12, &[1, 2, 3])?;
+        let checksum = frame.len() - 2;
+        frame[checksum] ^= 1;
+        assert!(host_frame(&frame).is_err());
+        Ok(())
+    }
 }
