@@ -28,7 +28,9 @@ enum Write {
 #[derive(Debug, Default)]
 struct Journal {
     writes: Vec<Vec<u8>>,
+    write_timeouts: Vec<Duration>,
     read_timeouts: Vec<Duration>,
+    acknowledged: Vec<u8>,
     recoveries: usize,
     elapsed: Duration,
 }
@@ -36,7 +38,13 @@ struct Journal {
 #[derive(Debug)]
 struct Script {
     reads: VecDeque<Read>,
+    ack_timeout: Duration,
+    reset_ack_timeout: Option<Duration>,
     read_delays: VecDeque<Duration>,
+    write_delays: VecDeque<Duration>,
+    wait_delays: VecDeque<Duration>,
+    ack_hook_delay: Duration,
+    clock_tick: Duration,
     writes: VecDeque<Write>,
     recovery_results: VecDeque<Result<(), io::ErrorKind>>,
     journal: Rc<RefCell<Journal>>,
@@ -48,7 +56,13 @@ impl Script {
         (
             Self {
                 reads: reads.into_iter().collect(),
+                ack_timeout: Duration::from_millis(20),
+                reset_ack_timeout: None,
                 read_delays: VecDeque::new(),
+                write_delays: VecDeque::new(),
+                wait_delays: VecDeque::new(),
+                ack_hook_delay: Duration::ZERO,
+                clock_tick: Duration::ZERO,
                 writes: VecDeque::new(),
                 recovery_results: VecDeque::new(),
                 journal: Rc::clone(&journal),
@@ -61,17 +75,39 @@ impl Script {
 impl Transport for Script {
     type Error = io::Error;
 
+    fn ack_timeout(&self) -> Duration {
+        self.ack_timeout
+    }
+
+    fn reset_ack_timeout(&self) -> Duration {
+        self.reset_ack_timeout.unwrap_or(self.ack_timeout)
+    }
+
+    fn acknowledged(&mut self, command: u8) {
+        self.journal.borrow_mut().acknowledged.push(command);
+        self.journal.borrow_mut().elapsed += self.ack_hook_delay;
+    }
+
     fn monotonic_time(&self) -> Duration {
-        self.journal.borrow().elapsed
+        let mut journal = self.journal.borrow_mut();
+        let now = journal.elapsed;
+        journal.elapsed += self.clock_tick;
+        now
     }
 
     fn wait(&mut self, duration: Duration) {
-        self.journal.borrow_mut().elapsed += duration;
+        self.journal.borrow_mut().elapsed += self
+            .wait_delays
+            .pop_front()
+            .unwrap_or(duration)
+            .max(duration);
     }
 
     fn write(&mut self, frame: &[u8], timeout: Duration) -> io::Result<usize> {
         assert!(!timeout.is_zero(), "expired request reached the backend");
         self.journal.borrow_mut().writes.push(frame.to_vec());
+        self.journal.borrow_mut().write_timeouts.push(timeout);
+        self.journal.borrow_mut().elapsed += self.write_delays.pop_front().unwrap_or_default();
         match self.writes.pop_front().unwrap_or(Write::Complete) {
             Write::Complete => Ok(frame.len()),
             Write::Reported(n) => Ok(n),
@@ -121,6 +157,245 @@ fn acknowledged_response() -> Vec<u8> {
 }
 
 #[test]
+fn impossible_read_count_remains_structural_failure_even_when_late() {
+    let mut mismatches = Vec::new();
+    for after_ack in [false, true] {
+        for late in [false, true] {
+            for invalid in [false, true] {
+                let mut reads = Vec::new();
+                if after_ack {
+                    reads.push(Read::Bytes(wire::ACK.to_vec()));
+                }
+                reads.push(if invalid {
+                    Read::OversizedLength
+                } else if after_ack {
+                    Read::Bytes(FIRMWARE_RESPONSE.to_vec())
+                } else {
+                    Read::Bytes(acknowledged_response())
+                });
+                let (mut script, journal) = Script::new(reads);
+                if after_ack {
+                    script.read_delays.push_back(Duration::ZERO);
+                }
+                script.read_delays.push_back(if late {
+                    TIMEOUT + Duration::from_millis(1)
+                } else {
+                    Duration::ZERO
+                });
+                script.recovery_results.push_back(Err(io::ErrorKind::Other));
+                let mut link = Link::new(script);
+                let result = link.command(0x02, &[], TIMEOUT);
+                let expected_progress = if after_ack {
+                    Progress::Acknowledged
+                } else {
+                    Progress::Sent
+                };
+                let good = if invalid {
+                    matches!(&result, Err(TransactionError { progress, failure: Failure::ReceiveLength { capacity, reported } }) if *progress == expected_progress && *reported == *capacity + 1)
+                } else if late {
+                    matches!(&result, Err(TransactionError { progress, failure: Failure::Deadline }) if *progress == expected_progress)
+                } else {
+                    result.is_ok()
+                };
+                println!(
+                    "after_ack={after_ack} late={late} invalid={invalid}: {result:?}; match={good}"
+                );
+                if !good {
+                    mismatches.push((after_ack, late, invalid));
+                }
+                if invalid || late {
+                    assert!(matches!(
+                        link.command(0x02, &[], TIMEOUT),
+                        Err(TransactionError {
+                            progress: Progress::NotSent,
+                            failure: Failure::RecoveryRequired
+                        })
+                    ));
+                    assert!(link.recover().is_err());
+                    assert!(matches!(
+                        link.command(0x02, &[], TIMEOUT),
+                        Err(TransactionError {
+                            progress: Progress::NotSent,
+                            failure: Failure::RecoveryRequired
+                        })
+                    ));
+                    assert_eq!(journal.borrow().writes.len(), 1);
+                }
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+}
+
+#[test]
+fn reset_host_budget_is_specific_and_capped_by_total_deadline() -> Result<(), Box<dyn Error>> {
+    // Replay the measured host durations, not the USB waveform or firmware timing.
+    for (reset, budget, total, accepted) in [
+        (true, None, 1000, false),
+        (true, Some(250), 1000, true),
+        (false, Some(250), 1000, false),
+        (true, Some(250), 390, false),
+    ] {
+        let response = if reset {
+            RESET_RESPONSE.as_slice()
+        } else {
+            FIRMWARE_RESPONSE.as_slice()
+        };
+        let (mut script, journal) = Script::new([
+            Read::Bytes(wire::ACK.to_vec()),
+            Read::Bytes(response.to_vec()),
+        ]);
+        script.ack_timeout = Duration::from_millis(50);
+        script.reset_ack_timeout = budget.map(Duration::from_millis);
+        script
+            .write_delays
+            .push_back(Duration::from_micros(129_256));
+        script.wait_delays.push_back(Duration::from_micros(70_529));
+        script.read_delays.push_back(Duration::from_micros(197_916));
+        let mut link = Link::new(script);
+        let timeout = Duration::from_millis(total);
+        let result = if reset {
+            link.reset(timeout).and_then(|c| c.commit())
+        } else {
+            link.command(2, &[], timeout).map(|_| ())
+        };
+        if accepted {
+            result?;
+            assert_eq!(journal.borrow().writes.len(), 2);
+            assert_eq!(journal.borrow().writes[1], wire::ACK);
+            assert_eq!(journal.borrow().acknowledged, [0x18]);
+        } else {
+            assert!(matches!(
+                result,
+                Err(TransactionError {
+                    progress: Progress::Sent,
+                    failure: Failure::Deadline
+                })
+            ));
+            assert!(journal.borrow().acknowledged.is_empty());
+            assert!(matches!(
+                link.command(2, &[], TIMEOUT),
+                Err(TransactionError {
+                    progress: Progress::NotSent,
+                    failure: Failure::RecoveryRequired
+                })
+            ));
+            assert_eq!(journal.borrow().writes.len(), 1);
+        }
+        let expected = Duration::from_millis(if reset { budget.unwrap_or(50) } else { 50 })
+            .min(timeout - Duration::from_micros(199_785));
+        assert_eq!(journal.borrow().read_timeouts[0], expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn reset_response_deadline_cannot_authorize_commit() {
+    let (mut script, journal) = Script::new([
+        Read::Bytes(wire::ACK.to_vec()),
+        Read::Bytes(RESET_RESPONSE.to_vec()),
+    ]);
+    script.reset_ack_timeout = Some(Duration::from_millis(250));
+    script
+        .read_delays
+        .extend([Duration::from_millis(198), Duration::from_millis(801)]);
+    let mut link = Link::new(script);
+    assert!(matches!(
+        link.reset(TIMEOUT),
+        Err(TransactionError {
+            progress: Progress::Acknowledged,
+            failure: Failure::Deadline
+        })
+    ));
+    assert_eq!(journal.borrow().writes.len(), 1);
+    assert!(matches!(
+        link.command(2, &[], TIMEOUT),
+        Err(TransactionError {
+            progress: Progress::NotSent,
+            failure: Failure::RecoveryRequired
+        })
+    ));
+}
+
+#[test]
+fn late_full_commit_write_requires_new_recovery_reset_and_commit() -> Result<(), Box<dyn Error>> {
+    let reset = [wire::ACK.as_slice(), RESET_RESPONSE.as_slice()].concat();
+    let (mut script, journal) = Script::new([
+        Read::Bytes(reset.clone()),
+        Read::Bytes(reset),
+        Read::Bytes(acknowledged_response()),
+    ]);
+    script.write_delays.extend([Duration::ZERO, TIMEOUT]);
+    let mut link = Link::new(script);
+    assert!(matches!(
+        link.reset(TIMEOUT)?.commit(),
+        Err(TransactionError {
+            progress: Progress::Sent,
+            failure: Failure::Deadline
+        })
+    ));
+    assert!(matches!(
+        link.command(2, &[], TIMEOUT),
+        Err(TransactionError {
+            progress: Progress::NotSent,
+            failure: Failure::RecoveryRequired
+        })
+    ));
+    assert_eq!(journal.borrow().writes.len(), 2);
+    link.recover()?;
+    assert!(matches!(
+        link.command(2, &[], TIMEOUT),
+        Err(TransactionError {
+            progress: Progress::NotSent,
+            failure: Failure::RecoveryRequired
+        })
+    ));
+    link.reset(TIMEOUT)?.commit()?;
+    assert_eq!(link.command(2, &[], TIMEOUT)?.data, [0x32, 1, 6, 7]);
+    assert_eq!(journal.borrow().writes.len(), 6);
+    Ok(())
+}
+
+#[test]
+fn late_full_recovery_write_does_not_admit_reset() {
+    let (mut script, journal) = Script::new([]);
+    script.write_delays.push_back(TIMEOUT);
+    let mut link = Link::new(script);
+    assert!(matches!(
+        link.recover(),
+        Err(TransactionError {
+            progress: Progress::Sent,
+            failure: Failure::Deadline
+        })
+    ));
+    assert!(matches!(
+        link.reset(TIMEOUT),
+        Err(TransactionError {
+            progress: Progress::NotSent,
+            failure: Failure::RecoveryRequired
+        })
+    ));
+    assert_eq!(journal.borrow().writes, [wire::ACK.to_vec()]);
+    assert_eq!(journal.borrow().recoveries, 1);
+}
+
+#[test]
+fn ack_hook_cannot_extend_total_deadline_for_buffered_response() {
+    let (mut script, journal) = Script::new([Read::Bytes(acknowledged_response())]);
+    script.ack_hook_delay = TIMEOUT;
+    let mut link = Link::new(script);
+    assert!(matches!(
+        link.command(2, &[], TIMEOUT),
+        Err(TransactionError {
+            progress: Progress::Acknowledged,
+            failure: Failure::Deadline
+        })
+    ));
+    assert_eq!(journal.borrow().writes.len(), 1);
+    assert_eq!(journal.borrow().acknowledged, [2]);
+}
+
+#[test]
 fn coalesced_ack_response_completes_one_transaction() -> Result<(), Box<dyn Error>> {
     let (script, journal) = Script::new([Read::Bytes(acknowledged_response())]);
     let mut link = Link::new(script);
@@ -129,6 +404,7 @@ fn coalesced_ack_response_completes_one_transaction() -> Result<(), Box<dyn Erro
     assert_eq!(response.data, [0x32, 1, 6, 7]);
     assert_eq!(journal.borrow().writes, [FIRMWARE_REQUEST.to_vec()]);
     assert_eq!(journal.borrow().read_timeouts.len(), 1);
+    assert_eq!(journal.borrow().acknowledged, [2]);
     Ok(())
 }
 
@@ -146,6 +422,7 @@ fn fragmented_ack_and_response_preserve_buffered_bytes() -> Result<(), Box<dyn E
         [20, 20, 998].map(Duration::from_millis)
     );
     assert_eq!(journal.borrow().writes.len(), 1);
+    assert_eq!(journal.borrow().acknowledged, [2]);
     Ok(())
 }
 
@@ -176,6 +453,7 @@ fn ack_loss_is_not_replayed_and_requires_explicit_recovery() -> Result<(), Box<d
         })
     ));
     assert_eq!(journal.borrow().writes.len(), 1);
+    assert!(journal.borrow().acknowledged.is_empty());
     link.recover()?;
     assert_eq!(journal.borrow().recoveries, 2);
     assert_eq!(journal.borrow().writes[1], wire::ACK);
@@ -189,6 +467,51 @@ fn ack_loss_is_not_replayed_and_requires_explicit_recovery() -> Result<(), Box<d
     link.reset(TIMEOUT)?.commit()?;
     assert_eq!(link.command(2, &[], TIMEOUT)?.command, 3);
     assert_eq!(journal.borrow().writes.len(), 5);
+    Ok(())
+}
+
+#[test]
+fn disconnected_after_ack_requires_successful_recovery_and_new_reset() -> Result<(), Box<dyn Error>>
+{
+    for kind in [
+        io::ErrorKind::NotConnected,
+        io::ErrorKind::UnexpectedEof,
+        io::ErrorKind::BrokenPipe,
+    ] {
+        let (mut script, journal) = Script::new([
+            Read::Bytes(wire::ACK.to_vec()),
+            Read::Error(kind),
+            Read::Bytes([wire::ACK.as_slice(), RESET_RESPONSE.as_slice()].concat()),
+            Read::Bytes(acknowledged_response()),
+        ]);
+        script
+            .recovery_results
+            .extend([Err(io::ErrorKind::NotConnected), Ok(()), Ok(())]);
+        let mut link = Link::new(script);
+        assert!(
+            matches!(link.command(2,&[],TIMEOUT),Err(TransactionError{progress:Progress::Acknowledged,failure:Failure::Io(e)}) if e.kind()==kind)
+        );
+        assert!(link.recover().is_err());
+        assert!(matches!(
+            link.command(2, &[], TIMEOUT),
+            Err(TransactionError {
+                progress: Progress::NotSent,
+                failure: Failure::RecoveryRequired
+            })
+        ));
+        assert_eq!(journal.borrow().writes.len(), 1);
+        link.recover()?;
+        assert!(matches!(
+            link.command(2, &[], TIMEOUT),
+            Err(TransactionError {
+                progress: Progress::NotSent,
+                failure: Failure::RecoveryRequired
+            })
+        ));
+        link.reset(TIMEOUT)?.commit()?;
+        assert_eq!(link.command(2, &[], TIMEOUT)?.data, [0x32, 1, 6, 7]);
+        assert_eq!(journal.borrow().writes.len(), 5);
+    }
     Ok(())
 }
 
@@ -427,6 +750,162 @@ fn coalesced_response_cannot_extend_the_ack_deadline() {
         })
     ));
     assert_eq!(journal.borrow().writes.len(), 1);
+}
+
+#[test]
+fn fragmented_ack_uses_one_budget_and_late_fragment_cannot_publish_ack() {
+    for reset in [false, true] {
+        let budget_ms = if reset { 250 } else { 50 };
+        for final_us in [999, 1000, 1001] {
+            let response = if reset {
+                RESET_RESPONSE.as_slice()
+            } else {
+                FIRMWARE_RESPONSE.as_slice()
+            };
+            let (mut script, journal) = Script::new([
+                Read::Bytes(wire::ACK[..3].to_vec()),
+                Read::Bytes([&wire::ACK[3..], response].concat()),
+            ]);
+            script.ack_timeout = Duration::from_millis(50);
+            script.reset_ack_timeout = Some(Duration::from_millis(250));
+            script.read_delays = [
+                Duration::from_millis(budget_ms - 1),
+                Duration::from_micros(final_us),
+            ]
+            .into();
+            let mut link = Link::new(script);
+            let result = if reset {
+                link.reset(TIMEOUT).map(drop)
+            } else {
+                link.command(2, &[], TIMEOUT).map(|_| ())
+            };
+            if final_us < 1000 {
+                assert!(result.is_ok(), "{result:?}");
+                assert_eq!(
+                    journal.borrow().acknowledged,
+                    [if reset { 0x18 } else { 2 }]
+                );
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(TransactionError {
+                        progress: Progress::Sent,
+                        failure: Failure::Deadline,
+                    })
+                ));
+                assert!(journal.borrow().acknowledged.is_empty());
+                assert!(matches!(
+                    link.command(2, &[], TIMEOUT),
+                    Err(TransactionError {
+                        progress: Progress::NotSent,
+                        failure: Failure::RecoveryRequired,
+                    })
+                ));
+            }
+            assert_eq!(
+                journal.borrow().read_timeouts,
+                [Duration::from_millis(budget_ms), Duration::from_millis(1)]
+            );
+            // A late fragment cannot cause a resend or authorize a reset commit.
+            assert_eq!(journal.borrow().writes.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn elapsed_time_between_deadline_checks_cannot_start_an_expired_write() -> Result<(), Box<dyn Error>>
+{
+    let (mut script, journal) = Script::new([Read::Bytes(acknowledged_response())]);
+    script.clock_tick = Duration::from_millis(1);
+    let mut link = Link::new(script);
+    assert!(matches!(
+        link.command(2, &[], Duration::from_millis(2)),
+        Err(TransactionError {
+            progress: Progress::NotSent,
+            failure: Failure::Deadline,
+        })
+    ));
+    assert!(journal.borrow().writes.is_empty());
+    assert!(journal.borrow().read_timeouts.is_empty());
+    // No backend write was attempted, so an ordinary new command remains legal.
+    assert_eq!(link.command(2, &[], TIMEOUT)?.data, [0x32, 1, 6, 7]);
+    assert_eq!(journal.borrow().writes, [FIRMWARE_REQUEST.to_vec()]);
+    assert_eq!(
+        journal.borrow().write_timeouts,
+        [TIMEOUT - Duration::from_millis(2)]
+    );
+    Ok(())
+}
+
+#[test]
+fn explicit_host_ack_budget_accepts_observed_delay_without_replay() -> Result<(), Box<dyn Error>> {
+    for budget_ms in [20, 50] {
+        let (mut script, journal) = Script::new([
+            Read::Bytes(wire::ACK.to_vec()),
+            Read::Bytes(FIRMWARE_RESPONSE.to_vec()),
+        ]);
+        script.ack_timeout = Duration::from_millis(budget_ms);
+        script.read_delays.push_back(Duration::from_micros(24_679));
+        let mut link = Link::new(script);
+        let result = link.command(2, &[], TIMEOUT);
+        if budget_ms == 50 {
+            assert_eq!(result?.data, [0x32, 1, 6, 7]);
+            assert_eq!(journal.borrow().acknowledged, [2]);
+        } else {
+            assert!(matches!(
+                result,
+                Err(TransactionError {
+                    progress: Progress::Sent,
+                    failure: Failure::Deadline
+                })
+            ));
+            assert!(matches!(
+                link.command(2, &[], TIMEOUT),
+                Err(TransactionError {
+                    progress: Progress::NotSent,
+                    failure: Failure::RecoveryRequired
+                })
+            ));
+            assert!(journal.borrow().acknowledged.is_empty());
+        }
+        assert_eq!(
+            journal.borrow().read_timeouts[0],
+            Duration::from_millis(budget_ms)
+        );
+        assert_eq!(journal.borrow().writes, [FIRMWARE_REQUEST.to_vec()]);
+    }
+    Ok(())
+}
+
+#[test]
+fn host_ack_budget_is_bounded_by_both_deadlines() {
+    for (total_ms, delay_ms) in [(1000, 50), (25, 23), (1000, 51)] {
+        let (mut script, journal) = Script::new([Read::Bytes(acknowledged_response())]);
+        script.ack_timeout = Duration::from_millis(50);
+        script
+            .read_delays
+            .push_back(Duration::from_millis(delay_ms));
+        let mut link = Link::new(script);
+        assert!(matches!(
+            link.command(2, &[], Duration::from_millis(total_ms)),
+            Err(TransactionError {
+                progress: Progress::Sent,
+                failure: Failure::Deadline
+            })
+        ));
+        assert!(matches!(
+            link.command(2, &[], TIMEOUT),
+            Err(TransactionError {
+                progress: Progress::NotSent,
+                failure: Failure::RecoveryRequired
+            })
+        ));
+        assert_eq!(
+            journal.borrow().read_timeouts,
+            [Duration::from_millis(50.min(total_ms - 2))]
+        );
+        assert_eq!(journal.borrow().writes.len(), 1);
+    }
 }
 
 #[test]

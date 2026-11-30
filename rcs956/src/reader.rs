@@ -7,8 +7,9 @@ mod type1;
 mod type_a_target;
 
 pub use dep::{
-    DepActivation, DepError, DepInitiator, DepLink, DepMessage, DepMode, DepPeer, DepRate,
-    DepRequest, DepTransferCause, MAX_DEP_MESSAGE_BYTES, PassiveDepTarget,
+    DepActivation, DepError, DepFinalResponse, DepInitiator, DepLink, DepMessage, DepMode, DepPeer,
+    DepRate, DepRequest, DepTransferCause, MAX_DEP_MESSAGE_BYTES, PassiveDepTarget,
+    PreparedDepInitiator,
 };
 pub use felica_link::{FelicaActivation, FelicaLink, FelicaListen, FelicaRole};
 pub use identity::{DeviceNameError, Model, Product};
@@ -89,8 +90,8 @@ pub enum Error<E> {
 impl<E: fmt::Debug> fmt::Display for Error<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Transaction(_) => f.write_str("reader transaction failed"),
-            Self::Recovery(_) => f.write_str("reader recovery failed"),
+            Self::Transaction(error) => write!(f, "reader transaction failed: {error}"),
+            Self::Recovery(error) => write!(f, "reader recovery failed: {error}"),
             Self::NotInitialized => f.write_str("reader requires initialization"),
             Self::Response(reason) => write!(f, "malformed reader response: {reason}"),
             Self::Configuration(_) => f.write_str("invalid reader configuration"),
@@ -120,6 +121,59 @@ impl<E: error::Error + 'static> error::Error for Error<E> {
             Self::TypeA(error) => Some(error),
             Self::TypeB(error) => Some(error),
             _ => None,
+        }
+    }
+}
+
+/// Result of an explicit stop followed by a strict, single idle observation.
+#[derive(Debug)]
+pub enum RfOffVerificationError<E> {
+    /// Recovery or the RF-off command did not complete.
+    Stop(Error<E>),
+    /// RF-off responded, but the subsequent status transaction failed.
+    Status(Error<E>),
+    /// RF-off responded, but the complete first `05` body was not all zero.
+    /// Includes retained Err values; the bytes are not proof of live RF.
+    NotIdle(Vec<u8>),
+}
+
+impl<E> RfOffVerificationError<E> {
+    /// Whether the stop response was confirmed, independently of strict idle.
+    pub const fn stop_response_confirmed(&self) -> bool {
+        !matches!(self, Self::Stop(_))
+    }
+
+    /// The first complete status body, if available. It must be retained as
+    /// evidence even if a later separately authorized recovery succeeds.
+    pub fn first_status(&self) -> Option<&[u8]> {
+        match self {
+            Self::NotIdle(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+}
+
+impl<E: fmt::Debug> fmt::Display for RfOffVerificationError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Stop(error) => write!(f, "RF-off response unconfirmed: {error}"),
+            Self::Status(error) => write!(
+                f,
+                "RF-off response confirmed; idle status unavailable: {error}"
+            ),
+            Self::NotIdle(status) => write!(
+                f,
+                "RF-off response confirmed; strict idle unconfirmed: {status:02X?}"
+            ),
+        }
+    }
+}
+
+impl<E: error::Error + 'static> error::Error for RfOffVerificationError<E> {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        match self {
+            Self::Stop(error) | Self::Status(error) => Some(error),
+            Self::NotIdle(_) => None,
         }
     }
 }
@@ -510,6 +564,48 @@ impl<T: Transport> Reader<T> {
         }
     }
 
+    fn recover_reset(&mut self) -> Result<(), Error<T::Error>> {
+        self.state = State::NeedsInitialization;
+        self.link.recover().map_err(Error::Recovery)?;
+        self.link
+            .reset(Duration::from_secs(1))
+            .and_then(|commit| commit.commit())
+            .map_err(Error::Transaction)
+    }
+
+    /// Cancel an unfinished transaction, complete the reset/ACK barrier and
+    /// request RF off. Use this for bounded cleanup even if initialization or
+    /// a card exchange failed. Success confirms the reader's RF-off response,
+    /// not an RF power measurement or the outcome of a previous card command.
+    /// The reader remains uninitialized; call [`Self::initialize`] before reuse.
+    /// No application command is replayed. If any step fails, RF-off is
+    /// unconfirmed; do not continue RF work on that basis.
+    pub fn recover_rf_off(&mut self) -> Result<(), Error<T::Error>> {
+        self.recover_reset()?;
+        self.disable_rf()
+    }
+
+    /// Explicit stop-only recovery followed by one strict GetGeneralStatus
+    /// (`04`) observation. Require the complete `05` body `[0; 5]`. The peer
+    /// must already be stopped; this is not a paired-device safety gate or a
+    /// physical field measurement. On RC-S956, reading Err can clear a retained
+    /// error, so never silently re-read or mask `29`/`31` to obtain a pass.
+    /// This leaves the reader uninitialized even on success. It is deliberately
+    /// separate from ordinary finish/cleanup, which must not consume the first
+    /// status observation before an independent verifier can record it.
+    pub fn recover_rf_off_checked(&mut self) -> Result<(), RfOffVerificationError<T::Error>> {
+        self.recover_rf_off()
+            .map_err(RfOffVerificationError::Stop)?;
+        let status = self
+            .command(0x04, &[], Duration::from_secs(1))
+            .map_err(RfOffVerificationError::Status)?;
+        if status == [0; 5] {
+            Ok(())
+        } else {
+            Err(RfOffVerificationError::NotIdle(status))
+        }
+    }
+
     /// Recover the transport, reset the reader, read its configuration, and enter
     /// RF-off readiness. Failure leaves the reader uninitialized; no command replay.
     /// Reset restores neither firmware parameters nor the `63 0D` reception
@@ -518,13 +614,8 @@ impl<T: Transport> Reader<T> {
     /// sets the firmware's RF retry count (`32 04`) to zero, so that a mute or
     /// failed exchange never resends card data behind the caller.
     pub fn initialize(&mut self) -> Result<ReaderInfo, Error<T::Error>> {
-        self.state = State::NeedsInitialization;
-        self.link.recover().map_err(Error::Recovery)?;
+        self.recover_reset()?;
         let wait = Duration::from_secs(1);
-        self.link
-            .reset(wait)
-            .and_then(|commit| commit.commit())
-            .map_err(Error::Transaction)?;
         let firmware: [u8; 4] = self
             .command(2, &[], wait)?
             .try_into()
@@ -644,6 +735,16 @@ impl<T: Transport> Reader<T> {
         Ok(())
     }
 
+    /// RFConfiguration acknowledges a setting with an empty response body.
+    /// A framed response with trailing data does not confirm the setting.
+    fn configure_rf_item(&mut self, args: &[u8]) -> Result<(), Error<T::Error>> {
+        if self.command(0x32, args, Duration::from_secs(1))?.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::Response("RF configuration response length"))
+        }
+    }
+
     fn configure_rf(
         &mut self,
         protocol: RfProtocol,
@@ -693,10 +794,10 @@ impl<T: Transport> Reader<T> {
             } else {
                 (4, 0x8f)
             };
-            self.command(0x32, &[5, 0, 0, retry], Duration::from_secs(1))?;
-            self.command(0x32, &[0x81, timing], Duration::from_secs(1))?;
+            self.configure_rf_item(&[5, 0, 0, retry])?;
+            self.configure_rf_item(&[0x81, timing])?;
             for item in info.configuration.rf_configuration(protocol) {
-                self.command(0x32, &item, Duration::from_secs(1))?;
+                self.configure_rf_item(&item)?;
             }
             self.write_register(0x630d, 0)?;
         }
@@ -756,7 +857,7 @@ impl<T: Transport> Reader<T> {
         if let Some(timeout) = step
             && applied_timeout != Some(timeout)
         {
-            self.command(0x32, &timeout.args(), Duration::from_secs(1))?;
+            self.configure_rf_item(&timeout.args())?;
         }
         if applied_timer != desired_timer {
             self.command(0x1c, &desired_timer.args(), Duration::from_secs(1))?;
@@ -804,6 +905,7 @@ impl<T: Transport> Reader<T> {
                     target: *target,
                     timeout,
                     rate,
+                    usable: true,
                 }))
             }
             _ => {
@@ -944,6 +1046,25 @@ impl<T: Transport> Reader<T> {
         args.extend_from_slice(&timeout.ticks.to_le_bytes());
         args.extend_from_slice(data);
         let response = self.command(0xa0, &args, timeout.host_wait())?;
+        if protocol == RfProtocol::Felica {
+            self.felica_rf_response(response)
+        } else {
+            self.rf_response(response)
+        }
+    }
+
+    // A typed FeliCa exchange admits one complete packet. A status whose
+    // low six bits are zero but whose flags are not zero does not establish
+    // that contract. Keep the full status; do not reinterpret a continuation
+    // or reserved flag as a complete packet. Other RF errors retain the
+    // existing recovery/settling policy in rf_response.
+    fn felica_rf_response(&mut self, response: Vec<u8>) -> Result<Vec<u8>, Error<T::Error>> {
+        if let Some(&status) = response.first()
+            && status != 0
+            && status & 0x3f == 0
+        {
+            return Err(Error::RfStatus(status));
+        }
         self.rf_response(response)
     }
 
@@ -1036,8 +1157,8 @@ impl<T: Transport> Reader<T> {
 
     /// Disable RF and invalidate the configured mode. Call explicitly to observe
     /// failure; dropping a reader only releases the backend's OS resources.
-    /// If a raw NFC-A response was left pending, use [`Self::initialize`] to
-    /// recover the reader stream before issuing further commands.
+    /// If readiness was revoked (including a pending raw NFC-A response), use
+    /// [`Self::recover_rf_off`] for cleanup, then initialize before reuse.
     pub fn rf_off(&mut self) -> Result<(), Error<T::Error>> {
         let (info, response_timeout) = match &self.state {
             State::Ready {
@@ -1724,6 +1845,8 @@ fn admit_command<E>(data: &[u8], maximum: usize) -> Result<(), TargetExchangeErr
 /// polling timeout. A packet that leaves card state which a new Polling does
 /// not clear, such as authentication, must be declared with
 /// [`Selection::require_field_cycle`] before it is sent.
+/// A failed exchange after admission revokes this handle; a new selection
+/// cycles the field, or requires initialization if transport state was lost.
 #[derive(Debug)]
 pub struct FelicaCard<'a, T: Transport> {
     reader: &'a mut Reader<T>,
@@ -1732,6 +1855,7 @@ pub struct FelicaCard<'a, T: Transport> {
     target: u8,
     timeout: RfTimeout,
     rate: BitRate,
+    usable: bool,
 }
 impl<T: Transport> FelicaCard<'_, T> {
     /// Reader-selected target number.
@@ -1758,12 +1882,23 @@ impl<T: Transport> Selection for FelicaCard<'_, T> {
         &self.observation
     }
     fn exchange_packet(&mut self, packet: &[u8]) -> Result<Vec<u8>, Error<T::Error>> {
+        if !self.usable {
+            return Err(Error::NotInitialized);
+        }
         felica_packet::validate_length(packet, 2).map_err(Error::FelicaRequest)?;
-        let response = self
+        self.usable = false;
+        let result = self
             .reader
-            .exchange_rf(packet, self.timeout, RfProtocol::Felica)?;
-        felica_packet::validate_length(&response, 2).map_err(Error::FelicaResponse)?;
-        Ok(response)
+            .exchange_rf(packet, self.timeout, RfProtocol::Felica)
+            .and_then(|response| {
+                felica_packet::validate_length(&response, 2).map_err(Error::FelicaResponse)?;
+                Ok(response)
+            });
+        self.usable = result.is_ok();
+        if !self.usable {
+            self.reader.require_field_cycle();
+        }
+        result
     }
     fn require_field_cycle(&mut self) {
         self.reader.require_field_cycle();

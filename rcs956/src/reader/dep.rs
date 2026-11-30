@@ -38,12 +38,24 @@ pub enum DepMode {
 /// Initiator attributes observed in the NFC-DEP activation request.
 #[derive(Debug)]
 pub struct DepInitiator {
-    /// Active RF technology and rate.
+    /// RF technology and rate reported at initial activation.
+    /// This is not evidence of the final rate after a later PSL transition.
     pub rate: DepRate,
     /// Initiator's NFCID3 in wire order.
     pub nfcid3: [u8; 10],
     /// General bytes advertised by the initiator, in wire order.
     pub general_bytes: Vec<u8>,
+}
+
+/// Firmware-reported end of a single unchained final target response.
+/// This is local evidence; the peer must independently verify delivery and
+/// RLS_RES. Neither outcome permits another request on this selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepFinalResponse {
+    /// Exact status 29: the reader reports peer Release.
+    PeerReleaseReported,
+    /// Exact status 00: the reader reports another request, not Release.
+    NextRequestPending,
 }
 
 /// NFC-DEP activation or data exchange failure.
@@ -58,21 +70,43 @@ pub enum DepError<E> {
     GeneralBytes(usize),
     /// The message exceeded [MAX_DEP_MESSAGE_BYTES].
     MessageLength(usize),
+    /// A final response must fit a single unchained firmware submission.
+    FinalResponseLength(usize),
     /// The session has an unanswered request or was revoked after a failure.
     SessionUnavailable,
     /// Activation used an unsupported mode or returned malformed attributes.
     Activation,
+    /// The model word or firmware is outside the candidate S360 target profile.
+    UnsupportedDevice {
+        /// RC-S956 configuration-image model word.
+        model: u16,
+        /// Firmware response bytes, in reader wire order.
+        firmware: [u8; 4],
+    },
+    /// The candidate target profile was activated at a rate other than 212 kbps.
+    ActivationRate {
+        /// Required initial NFC-F activation rate.
+        expected: DepRate,
+        /// Rate reported by the target activation response.
+        actual: DepRate,
+    },
     /// The firmware returned a malformed response.
     Layout,
     /// The firmware reported an error, preserving the complete status byte.
     Status(u8),
     /// The peer did not accept use of a node address.
     NodeAddressUnavailable,
+    /// A final response cannot carry the request's node address.
+    /// No response was sent; the request can still be answered with
+    /// [`DepRequest::respond`].
+    AddressedFinalResponse,
     /// Failure after the message transfer began. The session is revoked.
     Transfer {
-        /// Application bytes submitted to firmware, including a failing fragment.
+        /// Application bytes attempted, including a failing fragment that may not
+        /// have been sent.
         attempted: usize,
-        /// Application bytes accepted by completed firmware commands.
+        /// Application bytes supported by a successful firmware status and any
+        /// required status-only response layout; not proof of peer receipt.
         accepted: usize,
         /// Application bytes collected before failure.
         received: DepMessage,
@@ -99,8 +133,8 @@ pub enum DepTransferCause<E> {
 impl<E: fmt::Debug> fmt::Display for DepError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Reader(_) => f.write_str("NFC-DEP reader command failed"),
-            Self::Listen(_) => f.write_str("NFC-DEP listen did not complete"),
+            Self::Reader(error) => write!(f, "NFC-DEP reader command failed: {error}"),
+            Self::Listen(error) => write!(f, "NFC-DEP listen did not complete: {error}"),
             Self::GeneralBytes(length) => {
                 write!(f, "{length} general bytes do not fit the ATR")
             }
@@ -108,11 +142,26 @@ impl<E: fmt::Debug> fmt::Display for DepError<E> {
                 f,
                 "NFC-DEP message of {length} bytes exceeds {MAX_DEP_MESSAGE_BYTES}"
             ),
+            Self::FinalResponseLength(length) => write!(
+                f,
+                "final NFC-DEP response of {length} bytes exceeds {DEP_CHUNK_BYTES}"
+            ),
             Self::SessionUnavailable => f.write_str("NFC-DEP session is unavailable"),
             Self::Activation => f.write_str("NFC-DEP activation is unsupported or malformed"),
+            Self::UnsupportedDevice { model, firmware } => write!(
+                f,
+                "PSL-based NFC-A 106 target profile requires RC-S360/S model 0221 firmware 33 01 30 07, received model {model:04X} firmware {firmware:02X?}"
+            ),
+            Self::ActivationRate { expected, actual } => write!(
+                f,
+                "PSL-based NFC-A 106 target profile requires initial NFC-F {expected:?} activation, received {actual:?}"
+            ),
             Self::Layout => f.write_str("malformed NFC-DEP firmware response"),
             Self::Status(status) => write!(f, "NFC-DEP status {status:02X}"),
             Self::NodeAddressUnavailable => f.write_str("peer did not accept a node address"),
+            Self::AddressedFinalResponse => {
+                f.write_str("final NFC-DEP response cannot carry a node address")
+            }
             Self::Transfer {
                 attempted,
                 accepted,
@@ -128,6 +177,9 @@ impl<E: fmt::Debug> fmt::Display for DepError<E> {
                 })?;
                 if let DepTransferCause::Status(status) = cause {
                     write!(f, " with status {status:02X}")?;
+                }
+                if let DepTransferCause::Reader(error) = cause {
+                    write!(f, ": {error}")?;
                 }
                 write!(
                     f,
@@ -160,6 +212,22 @@ impl<E> From<Error<E>> for DepError<E> {
 
 /// An exclusive passive NFC-DEP target session. The reader firmware handles
 /// the NFC-DEP data frames. Call [Self::finish] to leave listen mode.
+/// `finish` consumes the target even when cleanup fails.
+///
+/// ```no_run
+/// use rcs956::{reader::PassiveDepTarget, transport::Transport};
+/// fn finish_once<T: Transport>(target: PassiveDepTarget<'_, T>) {
+///     let _ = target.finish();
+/// }
+/// ```
+///
+/// ```compile_fail,E0382
+/// use rcs956::{reader::PassiveDepTarget, transport::Transport};
+/// fn finish_twice<T: Transport>(target: PassiveDepTarget<'_, T>) {
+///     let _ = target.finish();
+///     let _ = target.finish();
+/// }
+/// ```
 #[derive(Debug)]
 pub struct PassiveDepTarget<'a, T: Transport> {
     reader: &'a mut Reader<T>,
@@ -201,6 +269,22 @@ pub struct DepPeer {
 
 /// Exclusive NFC-DEP initiator session. The firmware owns RF framing and
 /// link-level acknowledgements. [Self::finish] restores reader readiness.
+/// The consumed link cannot be reused, including when finish returns an error.
+///
+/// ```no_run
+/// use rcs956::{reader::DepLink, transport::Transport};
+/// fn finish_once<T: Transport>(link: DepLink<'_, T>) {
+///     let _ = link.finish();
+/// }
+/// ```
+///
+/// ```compile_fail,E0382
+/// use rcs956::{reader::DepLink, transport::Transport};
+/// fn finish_twice<T: Transport>(link: DepLink<'_, T>) {
+///     let _ = link.finish();
+///     let _ = link.finish();
+/// }
+/// ```
 #[derive(Debug)]
 pub struct DepLink<'a, T: Transport> {
     reader: &'a mut Reader<T>,
@@ -208,6 +292,38 @@ pub struct DepLink<'a, T: Transport> {
     target: Option<u8>,
     node_address: Option<u8>,
     timeout: RfTimeout,
+}
+
+/// Exclusive, initialized NFC-DEP initiator before the activation command.
+/// Preparing does not send InJumpForDEP. Dropping the handle leaves the reader
+/// requiring initialization; use `cancel` for explicit stop-only recovery.
+#[derive(Debug)]
+pub struct PreparedDepInitiator<'a, T: Transport> {
+    reader: &'a mut Reader<T>,
+    args: Vec<u8>,
+    node_address: Option<u8>,
+    timeout: RfTimeout,
+}
+
+impl<'a, T: Transport> PreparedDepInitiator<'a, T> {
+    /// Send the activation command once and consume the preparation authority.
+    pub fn activate(self) -> Result<DepLink<'a, T>, DepError<T::Error>> {
+        let timing = ResponseTimeout::for_request(self.timeout);
+        let response = self.reader.command(0x56, &self.args, timing.host_wait())?;
+        let (target, peer) = parse_peer(&response, self.node_address.is_some())?;
+        Ok(DepLink {
+            reader: self.reader,
+            peer,
+            target: Some(target),
+            node_address: self.node_address,
+            timeout: self.timeout,
+        })
+    }
+
+    /// Cancel without activation and perform the reader's stop-only recovery.
+    pub fn cancel(self) -> Result<(), Error<T::Error>> {
+        self.reader.recover_rf_off()
+    }
 }
 
 /// Parameters for initiating NFC-DEP.
@@ -235,6 +351,17 @@ impl<T: Transport> Reader<T> {
         activation: DepActivation<'_>,
         timeout: RfTimeout,
     ) -> Result<DepLink<'_, T>, DepError<T::Error>> {
+        self.prepare_dep(activation, timeout)?.activate()
+    }
+
+    /// Initialize and configure the initiator before arming a passive peer.
+    /// The returned exclusive handle may activate once, or cancel. No
+    /// additional reset or configuration is performed during activation.
+    pub fn prepare_dep(
+        &mut self,
+        activation: DepActivation<'_>,
+        timeout: RfTimeout,
+    ) -> Result<PreparedDepInitiator<'_, T>, DepError<T::Error>> {
         let args = initiator_arguments(activation)?;
         self.initialize()?;
         self.state = State::NeedsInitialization;
@@ -245,12 +372,9 @@ impl<T: Transport> Reader<T> {
         let timing = ResponseTimeout::for_request(timeout);
         expect_empty(self.command(0x32, &timing.args(), SETUP_WAIT)?)?;
         expect_empty(self.command(0x32, &[5, 0, 0, 0], SETUP_WAIT)?)?;
-        let response = self.command(0x56, &args, timing.host_wait())?;
-        let (target, peer) = parse_peer(&response, activation.node_address.is_some())?;
-        Ok(DepLink {
+        Ok(PreparedDepInitiator {
             reader: self,
-            peer,
-            target: Some(target),
+            args,
             node_address: activation.node_address,
             timeout,
         })
@@ -271,6 +395,51 @@ impl<T: Transport> Reader<T> {
             return Err(DepError::GeneralBytes(general_bytes.len()));
         }
         self.initialize()?;
+        self.listen_passive_dep_initialized(identity, general_bytes, timeout, None)
+    }
+
+    /// Listen for the candidate NFC-F 212 -> PSL -> NFC-A 106 profile.
+    ///
+    /// This is intentionally narrower than [`Self::listen_passive_dep`]: it
+    /// accepts only the observed RC-S360/S model word `0221` and firmware
+    /// identity `33 01 30 07`. It rejects an initial activation at any
+    /// rate other than NFC-F 212 before sending the ATR response. After a
+    /// rejected activation, the caller must perform explicit recovery.
+    /// The reader firmware is expected to consume PSL_REQ and send PSL_RES
+    /// internally after ATR_RES; this host API does not synthesize that RF
+    /// exchange. A passing mock is not hardware qualification.
+    pub fn listen_passive_dep_nfc_f212_psl_nfc_a106(
+        &mut self,
+        identity: [u8; 6],
+        general_bytes: &[u8],
+        timeout: RfTimeout,
+    ) -> Result<PassiveDepTarget<'_, T>, DepError<T::Error>> {
+        if general_bytes.len() > 47 {
+            return Err(DepError::GeneralBytes(general_bytes.len()));
+        }
+        let info = self.initialize()?;
+        let model = info.configuration.model().word();
+        if model != 0x0221 || info.firmware != [0x33, 0x01, 0x30, 0x07] {
+            return Err(DepError::UnsupportedDevice {
+                model,
+                firmware: info.firmware,
+            });
+        }
+        self.listen_passive_dep_initialized(
+            identity,
+            general_bytes,
+            timeout,
+            Some(DepRate::Kbps212),
+        )
+    }
+
+    fn listen_passive_dep_initialized(
+        &mut self,
+        identity: [u8; 6],
+        general_bytes: &[u8],
+        timeout: RfTimeout,
+        expected_rate: Option<DepRate>,
+    ) -> Result<PassiveDepTarget<'_, T>, DepError<T::Error>> {
         // Target registers and the firmware's selected mode are independent
         // of initiator RF configuration. Only a reset restores readiness.
         self.state = State::NeedsInitialization;
@@ -304,6 +473,14 @@ impl<T: Transport> Reader<T> {
             .command(0x8c, &parameters, timeout.host_wait())
             .map_err(DepError::Listen)?;
         let initiator = parse_activation(&response)?;
+        if let Some(expected) = expected_rate
+            && initiator.rate != expected
+        {
+            return Err(DepError::ActivationRate {
+                expected,
+                actual: initiator.rate,
+            });
+        }
         if initiator.rate == DepRate::Kbps106 {
             // A passive 106 kbps target needs these registers before ATR_RES.
             self.write_register(0x630d, 0)?;
@@ -351,6 +528,18 @@ impl<'reader, T: Transport> PassiveDepTarget<'reader, T> {
     pub fn finish(self) -> Result<(), Error<T::Error>> {
         self.reader.initialize().map(|_| ())
     }
+
+    /// Consume this target and perform only the bounded stop/recovery path.
+    ///
+    /// Unlike [Self::finish], this does not reinitialize to application
+    /// readiness or read GetGeneralStatus (which may consume a retained
+    /// error). It does not establish peer Release, strict idle or physical
+    /// RF stop. The caller must keep the preceding exchange result, obtain
+    /// independent stop/state evidence as required by its session policy,
+    /// and initialize again before using application APIs.
+    pub fn finish_stop_only(self) -> Result<(), Error<T::Error>> {
+        self.reader.recover_rf_off()
+    }
 }
 
 impl<T: Transport> DepRequest<'_, '_, T> {
@@ -376,17 +565,68 @@ impl<T: Transport> DepRequest<'_, '_, T> {
         }
         self.target.state = TargetState::Revoked;
         let mut transfer = Transfer::default();
-        let result = transfer.send(payload, self.message.node_address, |more, data| {
-            let command = if more { 0x94 } else { 0x8e };
-            self.target.reader.command(command, data, SETUP_WAIT)
-        });
+        let result = transfer.send(
+            payload,
+            self.message.node_address,
+            FinalFragmentReply::StatusOnly,
+            |more, data| {
+                let command = if more { 0x94 } else { 0x8e };
+                self.target.reader.command(command, data, SETUP_WAIT)
+            },
+        );
         match result {
-            Ok(reply) if reply == [0] => {}
-            Ok(_) => return Err(transfer.error(DepTransferCause::Layout)),
+            Ok(_) => {}
             Err(cause) => return Err(transfer.error(cause)),
         }
         self.target.state = TargetState::Waiting;
         Ok(())
+    }
+
+    /// Submit one final unchained, unaddressed response. In contrast to
+    /// `respond`, an exact `29` is returned as a distinct local Release
+    /// report, never a general transfer success. `31`, malformed responses,
+    /// deadline and I/O failures remain errors. All sent outcomes revoke
+    /// the selection. The caller must independently verify peer Release and
+    /// call `finish` to restore RF-off readiness.
+    pub fn respond_final(
+        &mut self,
+        payload: &[u8],
+    ) -> Result<DepFinalResponse, DepError<T::Error>> {
+        if !matches!(self.target.state, TargetState::Responding) {
+            return Err(DepError::SessionUnavailable);
+        }
+        if self.message.node_address.is_some() {
+            return Err(DepError::AddressedFinalResponse);
+        }
+        if payload.len() > DEP_CHUNK_BYTES {
+            return Err(DepError::FinalResponseLength(payload.len()));
+        }
+        self.target.state = TargetState::Revoked;
+        let transfer = Transfer {
+            attempted: payload.len(),
+            ..Transfer::default()
+        };
+        let reply = self
+            .target
+            .reader
+            .command(0x8e, payload, SETUP_WAIT)
+            .map_err(|error| transfer.error(DepTransferCause::Reader(error)))?;
+        match reply.as_slice() {
+            [0x29] => Ok(DepFinalResponse::PeerReleaseReported),
+            [0] => Ok(DepFinalResponse::NextRequestPending),
+            [status] => Err(DepError::Transfer {
+                attempted: payload.len(),
+                accepted: 0,
+                received: DepMessage::default(),
+                cause: DepTransferCause::Status(*status),
+            }),
+            _ => Err(DepError::Transfer {
+                attempted: payload.len(),
+                accepted: 0,
+                received: DepMessage::default(),
+                cause: DepTransferCause::Layout,
+            }),
+        }
     }
 }
 
@@ -405,12 +645,17 @@ impl<T: Transport> DepLink<'_, T> {
         let target = self.target.take().ok_or(DepError::SessionUnavailable)?;
         let mut transfer = Transfer::default();
         let result = (|| {
-            let reply = transfer.send(payload, self.node_address, |more, data| {
-                let mut args = Vec::with_capacity(1 + data.len());
-                args.push(target | if more { MORE_INFORMATION } else { 0 });
-                args.extend_from_slice(data);
-                self.reader.command(0x40, &args, self.timeout.host_wait())
-            })?;
+            let reply = transfer.send(
+                payload,
+                self.node_address,
+                FinalFragmentReply::PeerResponse,
+                |more, data| {
+                    let mut args = Vec::with_capacity(1 + data.len());
+                    args.push(target | if more { MORE_INFORMATION } else { 0 });
+                    args.extend_from_slice(data);
+                    self.reader.command(0x40, &args, self.timeout.host_wait())
+                },
+            )?;
             let mut first = Some(reply);
             transfer.receive(|| match first.take() {
                 Some(reply) => Ok(reply),
@@ -430,7 +675,26 @@ impl<T: Transport> DepLink<'_, T> {
         Ok(transfer.message)
     }
 
+    /// Request a protocol-level Release of the currently selected peer.
+    ///
+    /// Only the observed one-target response (count 1, status 0) completes
+    /// Release. The selection is revoked even on failure: neither Release nor
+    /// an application exchange is automatically replayed. A successful
+    /// Release is not proof of RF stop or remote application delivery.
+    /// Always call [Self::finish] afterwards to separately restore RF-off
+    /// readiness, including when Release fails.
+    pub fn release(&mut self) -> Result<(), DepError<T::Error>> {
+        let target = self.target.take().ok_or(DepError::SessionUnavailable)?;
+        let response = self.reader.command(0x52, &[1, target], SETUP_WAIT)?;
+        match response.as_slice() {
+            [1, 0] => Ok(()),
+            [1, status] => Err(DepError::Status(*status)),
+            _ => Err(DepError::Layout),
+        }
+    }
+
     /// End the link and restore RF-off readiness by reinitializing the reader.
+    /// This cleanup is independent of whether protocol Release was confirmed.
     pub fn finish(self) -> Result<(), Error<T::Error>> {
         self.reader.initialize().map(|_| ())
     }
@@ -443,11 +707,17 @@ struct Transfer {
     message: DepMessage,
 }
 
+enum FinalFragmentReply {
+    StatusOnly,
+    PeerResponse,
+}
+
 impl Transfer {
     fn send<E>(
         &mut self,
         mut payload: &[u8],
         mut node_address: Option<u8>,
+        final_reply: FinalFragmentReply,
         mut command: impl FnMut(bool, &[u8]) -> Result<Vec<u8>, Error<E>>,
     ) -> Result<Vec<u8>, DepTransferCause<E>> {
         loop {
@@ -462,12 +732,17 @@ impl Transfer {
             self.attempted += count;
             let reply = command(!rest.is_empty(), &data).map_err(DepTransferCause::Reader)?;
             let (status, _) = fragment(&reply)?;
+            // A non-final submission, or any target response submission, must
+            // return exactly the status-only success reply. Do not count an
+            // unvalidated fragment as accepted before checking that contract.
+            let status_only =
+                !rest.is_empty() || matches!(final_reply, FinalFragmentReply::StatusOnly);
+            if status_only && (status != 0 || reply.len() != 1) {
+                return Err(DepTransferCause::Layout);
+            }
             self.accepted += count;
             if rest.is_empty() {
                 return Ok(reply);
-            }
-            if status != 0 || reply.len() != 1 {
-                return Err(DepTransferCause::Layout);
             }
             payload = rest;
         }

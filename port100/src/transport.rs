@@ -266,10 +266,7 @@ impl<T: Transport> Link<T> {
         expected: u8,
         deadline: Deadline,
     ) -> Result<Vec<u8>, TransactionError<T::Error>> {
-        let remaining = deadline
-            .remaining(self.transport.monotonic_time())
-            .ok_or(not_sent(Failure::Deadline))?;
-        self.send_frame(frame, remaining)?;
+        self.send_frame(frame, deadline)?;
         let mut pending = Vec::with_capacity(PENDING_CAPACITY);
         let mut progress = Progress::Sent;
         loop {
@@ -306,8 +303,11 @@ impl<T: Transport> Link<T> {
     fn send_frame(
         &mut self,
         frame: &[u8],
-        timeout: Duration,
+        deadline: Deadline,
     ) -> Result<(), TransactionError<T::Error>> {
+        let timeout = deadline
+            .remaining(self.transport.monotonic_time())
+            .ok_or(not_sent(Failure::Deadline))?;
         self.state = StreamState::RecoveryRequired;
         let sending = |failure| TransactionError {
             progress: Progress::Sending,
@@ -318,7 +318,19 @@ impl<T: Transport> Link<T> {
             .write(frame, timeout)
             .map_err(|e| sending(Failure::Io(e)))?;
         match reported.cmp(&frame.len()) {
-            Ordering::Equal => Ok(()),
+            Ordering::Equal => {
+                if deadline
+                    .remaining(self.transport.monotonic_time())
+                    .is_none()
+                {
+                    Err(TransactionError {
+                        progress: Progress::Sent,
+                        failure: Failure::Deadline,
+                    })
+                } else {
+                    Ok(())
+                }
+            }
             Ordering::Less => Err(sending(Failure::ShortWrite {
                 requested: frame.len(),
                 transferred: reported,
@@ -343,7 +355,9 @@ impl<T: Transport> Link<T> {
         self.transport
             .recover()
             .map_err(|e| not_sent(Failure::Io(e)))?;
-        self.send_frame(&wire::ACK, CANCEL_WRITE)?;
+        let deadline = Deadline::after(self.transport.monotonic_time(), CANCEL_WRITE)
+            .ok_or(not_sent(Failure::Deadline))?;
+        self.send_frame(&wire::ACK, deadline)?;
         self.transport.wait(CANCEL_SETTLE);
         self.transport.recover().map_err(|e| TransactionError {
             progress: Progress::Sent,
@@ -381,26 +395,28 @@ fn next_frame<T: Transport>(
     deadline: Deadline,
 ) -> Result<Vec<u8>, Failure<T::Error>> {
     loop {
+        let remaining = deadline
+            .remaining(transport.monotonic_time())
+            .ok_or(Failure::Deadline)?;
         if let Some(length) = wire::frame_length(pending).map_err(Failure::Frame)?
             && pending.len() >= length
         {
             return Ok(pending.drain(..length).collect());
         }
-        let remaining = deadline
-            .remaining(transport.monotonic_time())
-            .ok_or(Failure::Deadline)?;
         let mut buffer = [0u8; READ_CHUNK];
         let n = transport
             .read(&mut buffer, remaining)
             .map_err(Failure::Io)?;
-        // Admit only bytes from a read that completed before the deadline.
-        if n == 0 || deadline.remaining(transport.monotonic_time()).is_none() {
-            return Err(Failure::Deadline);
-        }
+        // Preserve an impossible backend count even if the completion was
+        // also late. Neither fault admits any of the reported bytes.
         let bytes = buffer.get(..n).ok_or(Failure::ReceiveLength {
             capacity: buffer.len(),
             reported: n,
         })?;
+        // Admit only bytes from a read that completed before the deadline.
+        if n == 0 || deadline.remaining(transport.monotonic_time()).is_none() {
+            return Err(Failure::Deadline);
+        }
         pending.extend_from_slice(bytes);
     }
 }

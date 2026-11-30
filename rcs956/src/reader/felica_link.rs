@@ -44,12 +44,14 @@ pub struct FelicaActivation<'a, T: Transport> {
 
 /// Exclusive FeliCa packet stream for a host-run protocol. Sending and
 /// receiving are separate reader commands, so the reader stays in a mode that
-/// only [`Self::finish`] or [`Reader::initialize`] leaves.
+/// only [`Self::finish`] or [`Reader::initialize`] leaves. A failed transfer
+/// revokes the link; a cleanup operation never replays the failed transfer.
 #[derive(Debug)]
 pub struct FelicaLink<'a, T: Transport> {
     reader: &'a mut Reader<T>,
     role: FelicaRole,
     rate: BitRate,
+    usable: bool,
 }
 
 impl<T: Transport> Reader<T> {
@@ -83,6 +85,7 @@ impl<T: Transport> Reader<T> {
                 reader: self,
                 role: FelicaRole::Target,
                 rate,
+                usable: true,
             },
             packet,
         })
@@ -94,12 +97,18 @@ impl<'a, T: Transport> FelicaCard<'a, T> {
     /// polling rate. The reader requires initialization from here on, which
     /// [`FelicaLink::finish`] performs.
     pub fn into_link(self) -> FelicaLink<'a, T> {
-        let Self { reader, rate, .. } = self;
+        let Self {
+            reader,
+            rate,
+            usable,
+            ..
+        } = self;
         reader.state = State::NeedsInitialization;
         FelicaLink {
             reader,
             role: FelicaRole::Initiator,
             rate,
+            usable,
         }
     }
 }
@@ -128,17 +137,18 @@ impl<T: Transport> FelicaLink<'_, T> {
     /// Send one packet without receiving a reply.
     pub fn send(&mut self, packet: &[u8]) -> Result<(), Error<T::Error>> {
         felica_packet::validate_length(packet, 2).map_err(Error::FelicaRequest)?;
-        match self.role {
+        self.begin_transfer()?;
+        let result = match self.role {
             FelicaRole::Initiator => {
                 // A zero wait sends without receiving and reports RF timeout.
                 let mut args = Vec::with_capacity(packet.len() + 2);
                 args.extend_from_slice(&[0, 0]);
                 args.extend_from_slice(packet);
                 let response = self.reader.command(0xa0, &args, READER_WAIT)?;
-                match response.first() {
-                    Some(status) if status & 0x3f == 1 => Ok(()),
-                    Some(0) => Err(Error::Response("send-only packet received a frame")),
-                    _ => self.reader.rf_response(response).map(|_| ()),
+                match response.as_slice() {
+                    [1] => Ok(()),
+                    [0, ..] => Err(Error::Response("send-only packet received a frame")),
+                    _ => self.reader.felica_rf_response(response).map(|_| ()),
                 }
             }
             FelicaRole::Target => {
@@ -148,11 +158,15 @@ impl<T: Transport> FelicaLink<'_, T> {
                     _ => Err(Error::Response("target response status length")),
                 }
             }
-        }
+        };
+        self.usable = result.is_ok();
+        result
     }
 
-    /// Receive one packet; `None` means `wait` ended without a frame.
+    /// Receive one packet; `None` means the exact status-only timeout reply.
+    /// A contradictory or flagged timeout is an error and revokes the link.
     pub fn receive(&mut self, wait: RfTimeout) -> Result<Option<Vec<u8>>, Error<T::Error>> {
+        self.begin_transfer()?;
         let response = match self.role {
             FelicaRole::Initiator => {
                 self.reader
@@ -160,22 +174,29 @@ impl<T: Transport> FelicaLink<'_, T> {
             }
             FelicaRole::Target => self.reader.command(0x88, &[], wait.host_wait())?,
         };
-        self.packet(response)
+        let result = self.packet(response);
+        self.usable = result.is_ok();
+        result
     }
 
-    /// Send one packet and receive the next one in the same `A0` command;
-    /// `None` means `wait` ended without a frame.
+    /// Send one packet and receive the next one in the same `A0` command.
+    /// `None` means the wait ended without a frame; delivery remains uncertain.
+    /// No packet is replayed automatically. Existing FALP sessions also use
+    /// this operation in their target role.
     pub fn send_receive(
         &mut self,
         packet: &[u8],
         wait: RfTimeout,
     ) -> Result<Option<Vec<u8>>, Error<T::Error>> {
         felica_packet::validate_length(packet, 2).map_err(Error::FelicaRequest)?;
+        self.begin_transfer()?;
         let mut args = Vec::with_capacity(packet.len() + 2);
         args.extend_from_slice(&wait.ticks().to_le_bytes());
         args.extend_from_slice(packet);
         let response = self.reader.command(0xa0, &args, wait.host_wait())?;
-        self.packet(response)
+        let result = self.packet(response);
+        self.usable = result.is_ok();
+        result
     }
 
     /// Leave the packet stream and reinitialize the reader.
@@ -183,12 +204,20 @@ impl<T: Transport> FelicaLink<'_, T> {
         self.reader.initialize().map(|_| ())
     }
 
+    fn begin_transfer(&mut self) -> Result<(), Error<T::Error>> {
+        if !self.usable {
+            return Err(Error::NotInitialized);
+        }
+        self.usable = false;
+        Ok(())
+    }
+
     /// Interpret a reader reply carrying an RF status and optional packet.
     fn packet(&mut self, response: Vec<u8>) -> Result<Option<Vec<u8>>, Error<T::Error>> {
-        if matches!(response.first(), Some(status) if status & 0x3f == 1) {
+        if response.as_slice() == [1] {
             return Ok(None);
         }
-        let packet = self.reader.rf_response(response)?;
+        let packet = self.reader.felica_rf_response(response)?;
         felica_packet::validate_length(&packet, 2).map_err(Error::FelicaResponse)?;
         Ok(Some(packet))
     }

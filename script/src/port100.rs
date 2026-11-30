@@ -12,6 +12,12 @@ pub enum Answer {
     NormalData(Vec<u8>),
     /// ACK, then no response before the host deadline.
     Silence,
+    /// The command was sent, but no USB ACK was returned.
+    LostAck,
+    /// ACK followed by a simulated disconnect or other read error.
+    ReadError(io::ErrorKind),
+    /// ACK followed by a response delivered after the specified delay.
+    Late(Duration, Vec<u8>),
     /// ACK followed by the `7F` error frame.
     ReaderError,
 }
@@ -34,6 +40,22 @@ pub fn command(command: u8, args: &[u8], data: &[u8]) -> Step {
         args: args.to_vec(),
         answer: Answer::Data(data.to_vec()),
     }
+}
+
+/// Script a TgCommRF command with a caller-encoded response.
+pub fn tg_comm_rf(
+    parameters: &[u8; 24],
+    mdaa: u8,
+    receive_ms: u16,
+    transmit: &[u8],
+    reply: &[u8],
+) -> Step {
+    let mut args = vec![0, 0, 0xff, 0xff, mdaa];
+    args.extend_from_slice(parameters);
+    args.extend([0, 0]);
+    args.extend(receive_ms.to_le_bytes());
+    args.extend_from_slice(transmit);
+    command(0x48, &args, reply)
 }
 
 /// An InCommRF step that sends `packet` with a wait of `units` × 100 µs and
@@ -71,6 +93,8 @@ pub fn in_comm_rf_bits(
 enum Input {
     Bytes(Vec<u8>),
     Silence,
+    Error(io::ErrorKind),
+    Late(Duration, Vec<u8>),
 }
 
 /// Observations of the host's use of a [`Script`].
@@ -96,6 +120,7 @@ pub struct Script {
     input: VecDeque<Input>,
     journal: Rc<RefCell<Journal>>,
     elapsed: Duration,
+    recover_results: VecDeque<Result<(), io::ErrorKind>>,
 }
 
 impl Script {
@@ -114,9 +139,18 @@ impl Script {
                 input: VecDeque::new(),
                 journal: Rc::clone(&journal),
                 elapsed: Duration::ZERO,
+                recover_results: VecDeque::new(),
             },
             journal,
         )
+    }
+
+    /// Supply successive recovery results, including disconnected endpoints.
+    pub fn recovery_results(
+        &mut self,
+        results: impl IntoIterator<Item = Result<(), io::ErrorKind>>,
+    ) {
+        self.recover_results.extend(results);
     }
 }
 
@@ -227,6 +261,10 @@ impl Transport for Script {
             journal.command_times.push(self.elapsed);
             journal.remaining = self.steps.len();
         }
+        if matches!(&step.answer, Answer::LostAck) {
+            self.input.push_back(Input::Silence);
+            return Ok(bytes.len());
+        }
         self.input.push_back(Input::Bytes(ACK.to_vec()));
         let reply = match step.answer {
             Answer::Data(data) => Input::Bytes(extended_frame(&response_payload(command, &data)?)?),
@@ -234,6 +272,11 @@ impl Transport for Script {
                 Input::Bytes(normal_frame(&response_payload(command, &data)?)?)
             }
             Answer::Silence => Input::Silence,
+            Answer::LostAck => unreachable!("handled before ACK"),
+            Answer::ReadError(kind) => Input::Error(kind),
+            Answer::Late(delay, data) => {
+                Input::Late(delay, extended_frame(&response_payload(command, &data)?)?)
+            }
             Answer::ReaderError => Input::Bytes(normal_frame(&[0x7f])?),
         };
         self.input.push_back(reply);
@@ -256,6 +299,12 @@ impl Transport for Script {
                 self.elapsed += timeout;
                 Ok(0)
             }
+            Some(Input::Error(kind)) => Err(io::Error::new(kind, "scripted read error")),
+            Some(Input::Late(delay, bytes)) => {
+                self.elapsed += delay;
+                self.input.push_front(Input::Bytes(bytes));
+                self.read(buffer, timeout)
+            }
             None => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "read without a pending reader reply",
@@ -264,8 +313,12 @@ impl Transport for Script {
     }
 
     fn recover(&mut self) -> io::Result<()> {
-        self.input.clear();
         self.journal.borrow_mut().recoveries += 1;
+        self.recover_results
+            .pop_front()
+            .unwrap_or(Ok(()))
+            .map_err(|kind| io::Error::new(kind, "scripted recovery error"))?;
+        self.input.clear();
         Ok(())
     }
 }

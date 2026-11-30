@@ -14,6 +14,23 @@ pub trait Transport: fmt::Debug {
     /// Elapsed time since a fixed epoch for this transport. Values must be
     /// nondecreasing and account for transfers and waits.
     fn monotonic_time(&self) -> Duration;
+    /// Host ACK completion budget, measured after the command settle wait.
+    /// The default follows the observed 20 ms reader transport policy.
+    /// A backend with synchronous completion latency may explicitly allow
+    /// more time; the transaction's overall deadline still applies.
+    fn ack_timeout(&self) -> Duration {
+        Duration::from_millis(20)
+    }
+    /// Host ACK completion budget for the explicit reset transaction only.
+    /// Defaults to the ordinary policy; the reset transaction's overall
+    /// deadline still caps this budget. A late ACK never authorizes commit.
+    fn reset_ack_timeout(&self) -> Duration {
+        self.ack_timeout()
+    }
+    /// Observe a validated, in-deadline command ACK. This notification is
+    /// not confirmation of RF activation or command completion. Implementors
+    /// must return promptly; the original transaction deadline still applies.
+    fn acknowledged(&mut self, _command: u8) {}
     /// Block for at least the requested duration, including reader settle times.
     fn wait(&mut self, duration: Duration);
     /// Send one frame, including USB ZLP termination when needed.
@@ -286,14 +303,18 @@ impl<T: Transport> Link<T> {
         let frame = wire::encode(command, args).map_err(|e| not_sent(Failure::Frame(e)))?;
         let deadline = Deadline::after(self.transport.monotonic_time(), timeout)
             .ok_or(not_sent(Failure::Deadline))?;
-        let remaining = deadline
+        deadline
             .remaining(self.transport.monotonic_time())
             .ok_or(not_sent(Failure::Deadline))?;
-        self.send_frame(&frame, remaining)?;
+        self.send_frame(&frame, deadline)?;
         self.wait(Duration::from_millis(2));
-        let ack_deadline =
-            Deadline::after(self.transport.monotonic_time(), Duration::from_millis(20))
-                .map_or(deadline, |ack| ack.min(deadline));
+        let ack_timeout = if command == RESET {
+            self.transport.reset_ack_timeout()
+        } else {
+            self.transport.ack_timeout()
+        };
+        let ack_deadline = Deadline::after(self.transport.monotonic_time(), ack_timeout)
+            .map_or(deadline, |ack| ack.min(deadline));
         let mut pending = Vec::with_capacity(PENDING_CAPACITY);
         let mut progress = Progress::Sent;
         loop {
@@ -308,7 +329,10 @@ impl<T: Transport> Link<T> {
                 progress,
                 failure: Failure::Frame(e),
             })? {
-                Frame::Ack if progress == Progress::Sent => progress = Progress::Acknowledged,
+                Frame::Ack if progress == Progress::Sent => {
+                    progress = Progress::Acknowledged;
+                    self.transport.acknowledged(command);
+                }
                 Frame::Nak => {
                     return Err(TransactionError {
                         progress,
@@ -354,8 +378,14 @@ impl<T: Transport> Link<T> {
     fn send_frame(
         &mut self,
         frame: &[u8],
-        timeout: Duration,
+        deadline: Deadline,
     ) -> Result<(), TransactionError<T::Error>> {
+        // Recheck the original absolute deadline at the write boundary.
+        // Computing a new deadline from an earlier remaining duration would
+        // permit time spent between those observations to extend the budget.
+        let timeout = deadline
+            .remaining(self.transport.monotonic_time())
+            .ok_or(not_sent(Failure::Deadline))?;
         self.state = StreamState::RecoveryRequired;
         let sending = |failure| TransactionError {
             progress: Progress::Sending,
@@ -366,7 +396,19 @@ impl<T: Transport> Link<T> {
             .write(frame, timeout)
             .map_err(|e| sending(Failure::Io(e)))?;
         match reported.cmp(&frame.len()) {
-            Ordering::Equal => Ok(()),
+            Ordering::Equal => {
+                if deadline
+                    .remaining(self.transport.monotonic_time())
+                    .is_none()
+                {
+                    Err(TransactionError {
+                        progress: Progress::Sent,
+                        failure: Failure::Deadline,
+                    })
+                } else {
+                    Ok(())
+                }
+            }
             Ordering::Less => Err(sending(Failure::ShortWrite {
                 requested: frame.len(),
                 transferred: reported,
@@ -376,6 +418,16 @@ impl<T: Transport> Link<T> {
                 reported,
             })),
         }
+    }
+
+    fn send_frame_for(
+        &mut self,
+        frame: &[u8],
+        timeout: Duration,
+    ) -> Result<(), TransactionError<T::Error>> {
+        let deadline = Deadline::after(self.transport.monotonic_time(), timeout)
+            .ok_or(not_sent(Failure::Deadline))?;
+        self.send_frame(frame, deadline)
     }
 
     /// Clear pipe state, cancel an unfinished reader command with an out-of-band
@@ -388,7 +440,7 @@ impl<T: Transport> Link<T> {
         self.transport
             .recover()
             .map_err(|e| not_sent(Failure::Io(e)))?;
-        self.send_frame(&wire::ACK, Duration::from_secs(1))?;
+        self.send_frame_for(&wire::ACK, Duration::from_secs(1))?;
         self.wait(Duration::from_millis(10));
         self.transport.recover().map_err(|e| TransactionError {
             progress: Progress::Sent,
@@ -423,10 +475,10 @@ impl<T: Transport> ResetCommit<'_, T> {
     ///
     /// # Errors
     ///
-    /// A failed, short or over-reported ACK write leaves the commit uncertain
+    /// A failed, late, short or over-reported ACK write leaves the commit uncertain
     /// and requires [`Link::recover`].
     pub fn commit(self) -> Result<(), TransactionError<T::Error>> {
-        self.link.send_frame(&wire::ACK, self.timeout)?;
+        self.link.send_frame_for(&wire::ACK, self.timeout)?;
         self.link.wait(Duration::from_millis(10));
         self.link.state = StreamState::Ready;
         Ok(())
@@ -452,26 +504,28 @@ fn next_frame<T: Transport>(
     deadline: Deadline,
 ) -> Result<Vec<u8>, Failure<T::Error>> {
     loop {
+        let remaining = deadline
+            .remaining(transport.monotonic_time())
+            .ok_or(Failure::Deadline)?;
         if let Some(length) = wire::frame_length(pending).map_err(Failure::Frame)?
             && pending.len() >= length
         {
             return Ok(pending.drain(..length).collect());
         }
-        let remaining = deadline
-            .remaining(transport.monotonic_time())
-            .ok_or(Failure::Deadline)?;
         let mut buffer = [0u8; READ_CHUNK];
         let n = transport
             .read(&mut buffer, remaining)
             .map_err(Failure::Io)?;
-        // Admit only bytes from a read that completed before the deadline.
-        if n == 0 || deadline.remaining(transport.monotonic_time()).is_none() {
-            return Err(Failure::Deadline);
-        }
+        // Preserve an impossible backend count even if the completion was
+        // also late. Neither fault admits any of the reported bytes.
         let bytes = buffer.get(..n).ok_or(Failure::ReceiveLength {
             capacity: buffer.len(),
             reported: n,
         })?;
+        // Admit only bytes from a read that completed before the deadline.
+        if n == 0 || deadline.remaining(transport.monotonic_time()).is_none() {
+            return Err(Failure::Deadline);
+        }
         pending.extend_from_slice(bytes);
     }
 }

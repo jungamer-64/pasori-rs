@@ -416,6 +416,7 @@ impl<T: Transport> Reader<T> {
                 request,
                 observation,
                 wait,
+                selection: CardSelection::Active,
             })),
             Err(error) => {
                 self.require_field_cycle();
@@ -456,7 +457,10 @@ impl<T: Transport> Reader<T> {
         if field == Field::Off {
             *self.field()? = Field::On;
         }
-        felica_packet::validate_length(&response, 2).map_err(Error::FelicaResponse)?;
+        if let Err(error) = felica_packet::validate_length(&response, 2) {
+            self.require_field_cycle();
+            return Err(Error::FelicaResponse(error));
+        }
         Ok(Some(response))
     }
 
@@ -472,12 +476,22 @@ impl<T: Transport> Reader<T> {
 /// [`Selection::exchange_packet`] carries one packet with `5C` and waits as
 /// long as the Polling that selected the card; a missing reply is
 /// [`Error::NoResponse`] and revokes further exchanges on this selection.
+/// A malformed reply likewise revokes the selection. A requested field
+/// cycle takes effect before the next Polling; the current selection may
+/// still exchange packets until it is revoked or dropped.
 #[derive(Debug)]
 pub struct FelicaCard<'a, T: Transport> {
     reader: &'a mut Reader<T>,
     request: PollRequest,
     observation: PollResponse,
     wait: ResponseWait,
+    selection: CardSelection,
+}
+
+#[derive(Debug)]
+enum CardSelection {
+    Active,
+    Revoked,
 }
 
 impl<T: Transport> Selection for FelicaCard<'_, T> {
@@ -497,10 +511,25 @@ impl<T: Transport> Selection for FelicaCard<'_, T> {
     }
 
     fn exchange_packet(&mut self, packet: &[u8]) -> Result<Vec<u8>, Error<T::Error>> {
+        if matches!(self.selection, CardSelection::Revoked) {
+            return Err(Error::Transaction(TransactionError {
+                progress: Progress::NotSent,
+                failure: Failure::RecoveryRequired,
+            }));
+        }
         felica_packet::validate_length(packet, 2).map_err(Error::FelicaRequest)?;
-        self.reader
-            .exchange(packet, self.wait)?
-            .ok_or(Error::NoResponse)
+        match self.reader.exchange(packet, self.wait) {
+            Ok(Some(reply)) => Ok(reply),
+            Ok(None) => {
+                self.selection = CardSelection::Revoked;
+                Err(Error::NoResponse)
+            }
+            Err(error @ Error::FelicaResponse(_)) => {
+                self.selection = CardSelection::Revoked;
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn require_field_cycle(&mut self) {

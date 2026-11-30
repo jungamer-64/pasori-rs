@@ -5,6 +5,9 @@ use core::{mem, time::Duration};
 use felica_packet::{Idm, PollRequest, PollResponse, validate_length};
 use iso14443::nfca::{self, PassiveTarget, PassiveTargetReader, TargetEvent};
 
+mod dep;
+pub use dep::{DepTargetEvent, PassiveDepTarget};
+
 const EXCHANGE: u8 = 0x48;
 const RECEIVE_TIMEOUT: u32 = 0x80;
 const FIELD_OFF: u32 = 0x400;

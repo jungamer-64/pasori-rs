@@ -12,6 +12,7 @@
 
 extern crate alloc;
 
+pub mod dep_frame;
 pub mod reader;
 pub mod transport;
 pub mod wire;

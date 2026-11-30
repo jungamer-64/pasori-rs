@@ -5,15 +5,20 @@
 //! anticollision, RATS and the NFC-B ATTRIB itself; the reader carries each
 //! frame and, except where a card handle says otherwise, its CRC.
 
+mod dep;
+mod dep_profile;
 mod iso_dep;
 mod settings;
 mod target;
 mod type_a;
 mod type_b;
 
+pub use dep::PassiveDepLink;
+pub use dep_profile::{DepError, MAX_DEP_PAYLOAD_BYTES};
 pub use iso_dep::{Activation, IsoDepBlocks, IsoDepCard, READER_FRAME_SIZE};
 pub use target::{
-    FelicaTarget, IsoDepATarget, PollingResponder, TargetCommand, TargetWait, TypeATarget,
+    DepTargetEvent, FelicaTarget, IsoDepATarget, PassiveDepTarget, PollingResponder, TargetCommand,
+    TargetWait, TypeATarget,
 };
 pub use type_a::{TypeACard, TypeASelection};
 
@@ -100,7 +105,7 @@ pub enum Error<E> {
 impl<E: fmt::Debug> fmt::Display for Error<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Transaction(_) => f.write_str("reader transaction failed"),
+            Self::Transaction(error) => write!(f, "reader transaction failed: {error}"),
             Self::NotInitialized => f.write_str("reader requires initialization"),
             Self::Response(reason) => write!(f, "malformed reader response: {reason}"),
             Self::CommandStatus { command, status } => {
@@ -279,7 +284,13 @@ impl<T: Transport> Reader<T> {
                 command: cc,
                 status: *status,
             }),
-            _ => Err(Error::Response("status length")),
+            _ => {
+                // An invalid layout is not a known reader rejection. We
+                // cannot determine whether this setting took effect; do
+                // not allow a later ordinary operation to reuse readiness.
+                self.state = State::NeedsInitialization;
+                Err(Error::Response("status length"))
+            }
         }
     }
 
@@ -290,15 +301,7 @@ impl<T: Transport> Reader<T> {
         }
     }
 
-    /// Cancel any unfinished reader command, select the command type, read
-    /// the firmware and PD data versions, and switch the RF field off.
-    /// Failure leaves the reader uninitialized; no command replay.
-    ///
-    /// # Errors
-    ///
-    /// Returns transport failures, nonzero statuses, and responses whose
-    /// layout differs from the commands' fixed lengths.
-    pub fn initialize(&mut self) -> Result<ReaderInfo, Error<T::Error>> {
+    fn recover_select_command_type(&mut self) -> Result<u8, Error<T::Error>> {
         self.state = State::NeedsInitialization;
         self.link.recover().map_err(Error::Transaction)?;
         // Bit n of the big-endian bitmap reports command type n.
@@ -310,6 +313,30 @@ impl<T: Transport> Reader<T> {
             .find(|kind| types & (1_u64 << *kind) != 0)
             .unwrap_or(0);
         self.status_command(0x2a, &[command_type])?;
+        Ok(command_type)
+    }
+
+    /// Cancel an unfinished transaction, negotiate the supported command type
+    /// and request RF off even when initialization or an exchange failed.
+    /// Success confirms the reader's stop response, not RF power or the result
+    /// of an earlier application operation. No application command is replayed.
+    /// The reader remains uninitialized; initialize before reuse. Failure
+    /// leaves RF-off unconfirmed.
+    pub fn recover_rf_off(&mut self) -> Result<(), Error<T::Error>> {
+        self.recover_select_command_type()?;
+        self.switch_field_off()
+    }
+
+    /// Cancel any unfinished reader command, select the command type, read
+    /// the firmware and PD data versions, and switch the RF field off.
+    /// Failure leaves the reader uninitialized; no command replay.
+    ///
+    /// # Errors
+    ///
+    /// Returns transport failures, nonzero statuses, and responses whose
+    /// layout differs from the commands' fixed lengths.
+    pub fn initialize(&mut self) -> Result<ReaderInfo, Error<T::Error>> {
+        let command_type = self.recover_select_command_type()?;
         let firmware = Firmware {
             option_60: self.version(0x20, &[0x60])?,
             version: self.version(0x20, &[])?,
@@ -352,13 +379,18 @@ impl<T: Transport> Reader<T> {
     ///
     /// # Errors
     ///
-    /// Requires initialization; a failed command leaves the reader requiring
-    /// it again, and a nonzero status leaves the field state unknown.
+    /// Requires initialization. Any failed RF-off, including a nonzero
+    /// status or malformed response, revokes readiness. Use
+    /// [`Self::recover_rf_off`] for explicit cleanup, then initialize
+    /// before another application operation.
     pub fn rf_off(&mut self) -> Result<(), Error<T::Error>> {
-        self.ready()?;
-        self.set_field(Field::Unknown);
+        let (firmware, _) = self.ready()?;
+        self.state = State::NeedsInitialization;
         self.switch_field_off()?;
-        self.set_field(Field::Off);
+        self.state = State::Ready {
+            firmware,
+            field: Field::Off,
+        };
         Ok(())
     }
 
@@ -387,12 +419,24 @@ impl<T: Transport> Reader<T> {
             Field::Off | Field::On { .. } => {}
         }
         self.set_field(Field::Unknown);
-        self.status_command(0x00, &settings.rf(firmware))?;
-        self.status_command(0x02, &settings.protocol(firmware))?;
+        self.apply_settings(firmware, settings)?;
         self.set_field(Field::On {
             settings,
             cycle: false,
         });
+        Ok(())
+    }
+
+    /// Apply settings inside an already-owned activation without authorizing
+    /// ordinary reader operations or changing its NeedsInitialization state.
+    /// The session handle must be the only caller while RF remains active.
+    fn apply_settings(
+        &mut self,
+        firmware: Firmware,
+        settings: Settings,
+    ) -> Result<(), Error<T::Error>> {
+        self.status_command(0x00, &settings.rf(firmware))?;
+        self.status_command(0x02, &settings.protocol(firmware))?;
         Ok(())
     }
 
@@ -467,18 +511,30 @@ impl<T: Transport> Reader<T> {
         args.extend_from_slice(&wait.0.to_le_bytes());
         args.extend_from_slice(frame);
         let response = self.command(0x04, &args, wait.host_wait())?;
-        // Byte 5 and the card bytes follow the status only when the reader
-        // received card bytes.
+        // The observed receive-timeout response is exactly the four-byte
+        // status, with no final-bit count or card data. All ResponseWaits
+        // are positive. A successful status without data, or a timeout
+        // with trailing bytes, is not an explicit no-tag observation.
         let Some((&status, reply)) = response.split_first_chunk::<4>() else {
+            self.require_field_cycle();
             return Err(Error::Response("InCommRF length"));
         };
         match (u32::from_le_bytes(status), reply) {
-            (0, [] | [_]) => Ok(None),
+            (0, [] | [_]) => {
+                self.require_field_cycle();
+                Err(Error::Response("InCommRF success without received data"))
+            }
             (0, [last_bits, data @ ..]) => Ok(Some(Received {
                 data: data.to_vec(),
                 last_bits: *last_bits,
             })),
-            (RECEIVE_TIMEOUT, _) => Ok(None),
+            (RECEIVE_TIMEOUT, []) => Ok(None),
+            (RECEIVE_TIMEOUT, _) => {
+                self.require_field_cycle();
+                Err(Error::Response(
+                    "InCommRF receive timeout with trailing bytes",
+                ))
+            }
             (status, _) => {
                 self.require_field_cycle();
                 Err(Error::RfStatus(status))
@@ -505,8 +561,13 @@ impl<T: Transport> Reader<T> {
     ) -> Result<Option<FelicaCard<'_, T>>, Error<T::Error>> {
         let settings = Settings::Felica(rate);
         self.configure(settings)?;
-        let Some(packet) = self.felica_exchange(settings, &request.encode(), wait)? else {
-            return Ok(None);
+        let packet = match self.felica_exchange(settings, &request.encode(), wait) {
+            Ok(Some(packet)) => packet,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                self.require_field_cycle();
+                return Err(error);
+            }
         };
         match PollResponse::parse(&packet) {
             Ok(observation) => Ok(Some(FelicaCard {
@@ -515,6 +576,7 @@ impl<T: Transport> Reader<T> {
                 request,
                 observation,
                 wait,
+                usable: true,
             })),
             Err(error) => {
                 self.require_field_cycle();
@@ -534,8 +596,9 @@ impl<T: Transport> Reader<T> {
         let Some(received) = self.transceive(settings, packet, wait)? else {
             return Ok(None);
         };
-        felica_packet::validate_length(&received.data, 2).map_err(Error::FelicaResponse)?;
-        Ok(Some(received.data))
+        let packet = received.whole_bytes()?;
+        felica_packet::validate_length(&packet, 2).map_err(Error::FelicaResponse)?;
+        Ok(Some(packet))
     }
 }
 
@@ -543,7 +606,9 @@ impl<T: Transport> Reader<T> {
 ///
 /// [`Selection::exchange_packet`] carries one packet with InCommRF and waits
 /// as long as the Polling that selected the card; a missing reply is
-/// [`Error::NoResponse`].
+/// [`Error::NoResponse`]. Any uncertain exchange failure revokes this
+/// handle. A new selection must cycle the field (or initialize after a
+/// transport failure); a malformed request rejected before send is correctable.
 #[derive(Debug)]
 pub struct FelicaCard<'a, T: Transport> {
     reader: &'a mut Reader<T>,
@@ -551,6 +616,7 @@ pub struct FelicaCard<'a, T: Transport> {
     request: PollRequest,
     observation: PollResponse,
     wait: ResponseWait,
+    usable: bool,
 }
 
 impl<T: Transport> Selection for FelicaCard<'_, T> {
@@ -570,10 +636,20 @@ impl<T: Transport> Selection for FelicaCard<'_, T> {
     }
 
     fn exchange_packet(&mut self, packet: &[u8]) -> Result<Vec<u8>, Error<T::Error>> {
+        if !self.usable {
+            return Err(Error::FieldReset);
+        }
         felica_packet::validate_length(packet, 2).map_err(Error::FelicaRequest)?;
-        self.reader
-            .felica_exchange(Settings::Felica(self.rate), packet, self.wait)?
-            .ok_or(Error::NoResponse)
+        self.usable = false;
+        let result = self
+            .reader
+            .felica_exchange(Settings::Felica(self.rate), packet, self.wait)
+            .and_then(|reply| reply.ok_or(Error::NoResponse));
+        self.usable = result.is_ok();
+        if !self.usable {
+            self.reader.require_field_cycle();
+        }
+        result
     }
 
     fn require_field_cycle(&mut self) {

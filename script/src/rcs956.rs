@@ -24,6 +24,12 @@ pub enum Answer {
     Data(Vec<u8>),
     /// ACK, then the response is lost.
     LostAfterAck,
+    /// The command was sent but no ACK returned by the host deadline.
+    LostAck,
+    /// ACK followed by an empty read at the response deadline.
+    SilenceAfterAck,
+    /// ACK followed by an I/O failure (e.g. simulated USB disconnect).
+    ReadError(io::ErrorKind),
     /// Response data that completes the given time after the ACK.
     Late(Duration, Vec<u8>),
 }
@@ -50,6 +56,8 @@ enum Input {
     Bytes(Vec<u8>),
     Late(Duration, Vec<u8>),
     Timeout,
+    Silence,
+    Error(io::ErrorKind),
 }
 
 /// Observations of the host's use of a [`Script`].
@@ -75,6 +83,7 @@ pub struct Script {
     input: VecDeque<Input>,
     journal: Rc<RefCell<Journal>>,
     elapsed: Duration,
+    recover_results: VecDeque<Result<(), io::ErrorKind>>,
 }
 
 impl Script {
@@ -93,9 +102,18 @@ impl Script {
                 input: VecDeque::new(),
                 journal: Rc::clone(&journal),
                 elapsed: Duration::ZERO,
+                recover_results: VecDeque::new(),
             },
             journal,
         )
+    }
+
+    /// Supply successive transport recovery results; failure leaves input queued.
+    pub fn recovery_results(
+        &mut self,
+        results: impl IntoIterator<Item = Result<(), io::ErrorKind>>,
+    ) {
+        self.recover_results.extend(results);
     }
 }
 
@@ -173,6 +191,15 @@ impl Transport for Script {
                     self.input.push_back(Input::Bytes(wire::ACK.to_vec()));
                     self.input.push_back(Input::Timeout);
                 }
+                Answer::LostAck => self.input.push_back(Input::Silence),
+                Answer::SilenceAfterAck => {
+                    self.input.push_back(Input::Bytes(wire::ACK.to_vec()));
+                    self.input.push_back(Input::Silence);
+                }
+                Answer::ReadError(kind) => {
+                    self.input.push_back(Input::Bytes(wire::ACK.to_vec()));
+                    self.input.push_back(Input::Error(kind));
+                }
                 Answer::Late(delay, data) => {
                     let response_cc = cc.checked_add(1).ok_or_else(|| {
                         io::Error::new(io::ErrorKind::InvalidInput, "response command overflow")
@@ -208,6 +235,11 @@ impl Transport for Script {
                 io::ErrorKind::TimedOut,
                 "scripted reader response loss",
             )),
+            Some(Input::Silence) => {
+                self.elapsed += timeout;
+                Ok(0)
+            }
+            Some(Input::Error(kind)) => Err(io::Error::new(kind, "scripted read error")),
             None => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "read without a pending reader reply",
@@ -216,8 +248,12 @@ impl Transport for Script {
     }
 
     fn recover(&mut self) -> io::Result<()> {
-        self.input.clear();
         self.journal.borrow_mut().recoveries += 1;
+        self.recover_results
+            .pop_front()
+            .unwrap_or(Ok(()))
+            .map_err(|kind| io::Error::new(kind, "scripted recovery failure"))?;
+        self.input.clear();
         Ok(())
     }
 }

@@ -304,14 +304,18 @@ fn rejected_rf_setting_revokes_reader_readiness() -> TestResult {
 fn a_declared_card_state_cycles_the_field_before_the_next_polling() -> TestResult {
     let (mut reader, journal) = initialized(vec![
         command(0x5c, &WILDCARD_POLLING, &polling_reply()),
+        command(0x5c, &read_request(), &read_reply()),
         command(0x54, &[], &[0]),
         command(0x5c, &WILDCARD_POLLING, &polling_reply()),
     ])?;
     let wait = wait().ok_or("wait")?;
-    reader
-        .poll_felica(wildcard()?, wait)?
-        .ok_or("card absent")?
-        .require_field_cycle();
+    {
+        let mut card = reader
+            .poll_felica(wildcard()?, wait)?
+            .ok_or("card absent")?;
+        card.require_field_cycle();
+        assert_eq!(card.exchange_packet(&read_request())?, read_reply());
+    }
     reader
         .poll_felica(wildcard()?, wait)?
         .ok_or("card absent")?;
@@ -338,6 +342,62 @@ fn a_malformed_polling_reply_requires_a_field_cycle() -> TestResult {
             expected: 1,
             actual: 3
         }))
+    ));
+    assert!(reader.poll_felica(wildcard()?, wait)?.is_some());
+    assert_eq!(journal.borrow().remaining, 0);
+    Ok(())
+}
+
+#[test]
+fn an_invalid_felica_length_revokes_the_selection_without_replaying() -> TestResult {
+    let mut malformed = read_reply();
+    malformed[0] -= 1;
+    let (mut reader, journal) = initialized(vec![
+        command(0x5c, &WILDCARD_POLLING, &polling_reply()),
+        command(0x5c, &read_request(), &malformed),
+        command(0x54, &[], &[0]),
+        command(0x5c, &WILDCARD_POLLING, &polling_reply()),
+        command(0x5c, &read_request(), &read_reply()),
+    ])?;
+    let wait = wait().ok_or("wait")?;
+    {
+        let mut card = reader
+            .poll_felica(wildcard()?, wait)?
+            .ok_or("card absent")?;
+        assert!(matches!(
+            card.exchange_packet(&read_request()),
+            Err(Error::FelicaResponse(PacketError::Length { .. }))
+        ));
+        let commands = journal.borrow().commands.len();
+        assert!(matches!(
+            card.exchange_packet(&read_request()),
+            Err(Error::Transaction(error))
+                if error.progress == Progress::NotSent
+                    && matches!(error.failure, Failure::RecoveryRequired)
+        ));
+        assert_eq!(journal.borrow().commands.len(), commands);
+    }
+    let mut card = reader
+        .poll_felica(wildcard()?, wait)?
+        .ok_or("card absent")?;
+    assert_eq!(card.exchange_packet(&read_request())?, read_reply());
+    assert_eq!(journal.borrow().remaining, 0);
+    Ok(())
+}
+
+#[test]
+fn an_invalid_polling_length_requires_a_field_cycle() -> TestResult {
+    let mut malformed = polling_reply();
+    malformed[0] -= 1;
+    let (mut reader, journal) = initialized(vec![
+        command(0x5c, &WILDCARD_POLLING, &malformed),
+        command(0x54, &[], &[0]),
+        command(0x5c, &WILDCARD_POLLING, &polling_reply()),
+    ])?;
+    let wait = wait().ok_or("wait")?;
+    assert!(matches!(
+        reader.poll_felica(wildcard()?, wait),
+        Err(Error::FelicaResponse(PacketError::Length { .. }))
     ));
     assert!(reader.poll_felica(wildcard()?, wait)?.is_some());
     assert_eq!(journal.borrow().remaining, 0);
