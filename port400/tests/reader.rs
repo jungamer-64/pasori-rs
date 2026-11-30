@@ -17,6 +17,114 @@ const POLL: [u8; 6] = [6, 0, 0xff, 0xff, 0, 0];
 const POLLED: [u8; 18] = [18, 1, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6, 7];
 const SET_212: [u8; 12] = [0xff, 0x50, 0, 0, 6, 0xff, 0x6e, 3, 5, 1, 0x89, 0];
 const SET_424: [u8; 12] = [0xff, 0x50, 0, 0, 6, 0xff, 0x6e, 3, 5, 1, 0x92, 0];
+const TYPE_V_FRAMING: [u8; 10] = [0xff, 0x50, 0, 2, 4, 0x8f, 2, 2, 2, 0];
+const TYPE_V_INVENTORY: [u8; 10] = [0xff, 0x50, 0, 2, 4, 0x8f, 2, 2, 3, 0];
+const GET_UID: [u8; 5] = [0xff, 0xca, 0, 0, 0];
+const TYPE_V_UID: [u8; 10] = [0x31, 2, 3, 4, 5, 6, 7, 0xe0, 0x90, 0];
+
+fn type_v_inventory(reply: &[u8]) -> [Step; 3] {
+    [
+        command(&TYPE_V_FRAMING, &OK),
+        command(&RF_OFF, &OK),
+        command(&TYPE_V_INVENTORY, reply),
+    ]
+}
+
+#[test]
+fn type_v_reads_four_byte_blocks_from_the_selected_card() -> Result<(), Box<dyn StdError>> {
+    let mut steps = initialization();
+    steps.extend(type_v_inventory(&OK));
+    steps.push(command(&GET_UID, &TYPE_V_UID));
+    for block in [0, 1, 0xff] {
+        steps.push(command(
+            &[0xff, 0xb0, block, 0, 4],
+            &[block, 0x23, 0x45, 0x67, 0x90, 0],
+        ));
+    }
+    steps.extend(finish());
+    let mut reader = Reader::new(Script::new(steps));
+    reader.initialize()?;
+    {
+        let mut card = reader.poll_type_v()?.ok_or("missing Type V selection")?;
+        assert_eq!(card.uid(), [0x31, 2, 3, 4, 5, 6, 7, 0xe0]);
+        for block in [0, 1, 0xff] {
+            assert_eq!(card.read_block(block)?, [block, 0x23, 0x45, 0x67]);
+        }
+    }
+    reader.finish()?;
+    assert!(reader.into_transport().is_exhausted());
+    Ok(())
+}
+
+#[test]
+fn type_v_inventory_miss_leaves_the_field_to_be_stopped() -> Result<(), Box<dyn StdError>> {
+    // RC-S300/S MI_01 returns this inner status in a successful outer APDU.
+    const NO_ICC: [u8; 7] = [0xc0, 3, 1, 0x64, 1, 0x90, 0];
+    let mut steps = initialization();
+    steps.extend(type_v_inventory(&NO_ICC));
+    steps.push(command(&RF_OFF, &OK));
+    steps.extend(type_v_inventory(&NO_ICC));
+    steps.extend(finish());
+    let mut reader = Reader::new(Script::new(steps));
+    assert!(matches!(reader.poll_type_v(), Err(Error::NotInitialized)));
+    reader.initialize()?;
+    assert!(reader.poll_type_v()?.is_none());
+    assert!(reader.poll_type_v()?.is_none());
+    reader.finish()?;
+    assert!(reader.into_transport().is_exhausted());
+    Ok(())
+}
+
+#[test]
+fn type_v_propagates_unexpected_status_and_rejects_malformed_uid() -> Result<(), Box<dyn StdError>>
+{
+    let mut steps = initialization();
+    steps.extend(type_v_inventory(&[0xc0, 3, 1, 0x6a, 0x80, 0x90, 0]));
+    steps.push(command(&RF_OFF, &OK));
+    steps.extend(type_v_inventory(&OK));
+    steps.push(command(&GET_UID, &[1, 2, 3, 4, 0x90, 0]));
+    steps.extend(finish());
+    let mut reader = Reader::new(Script::new(steps));
+    reader.initialize()?;
+    assert!(matches!(
+        reader.poll_type_v(),
+        Err(Error::DeviceApdu(ApduError::ObjectStatus {
+            index: 1,
+            status: [0x6a, 0x80]
+        }))
+    ));
+    assert!(matches!(reader.poll_type_v(), Err(Error::ReplyLength(4))));
+    reader.finish()?;
+    assert!(reader.into_transport().is_exhausted());
+    Ok(())
+}
+
+#[test]
+fn type_v_block_failure_revokes_the_selection() -> Result<(), Box<dyn StdError>> {
+    for response in [&[0x69, 0x85][..], &[1, 2, 3, 0x90, 0]] {
+        let mut steps = initialization();
+        steps.extend(type_v_inventory(&OK));
+        steps.push(command(&GET_UID, &TYPE_V_UID));
+        steps.push(command(&[0xff, 0xb0, 1, 0, 4], response));
+        steps.extend(finish());
+        let mut reader = Reader::new(Script::new(steps));
+        reader.initialize()?;
+        {
+            let mut card = reader.poll_type_v()?.ok_or("missing Type V selection")?;
+            match *response {
+                [0x69, 0x85] => assert!(matches!(
+                    card.read_block(1),
+                    Err(Error::DeviceApdu(ApduError::Status([0x69, 0x85])))
+                )),
+                _ => assert!(matches!(card.read_block(1), Err(Error::ReplyLength(3)))),
+            }
+            assert!(matches!(card.read_block(2), Err(Error::SelectionInvalid)));
+        }
+        reader.finish()?;
+        assert!(reader.into_transport().is_exhausted());
+    }
+    Ok(())
+}
 
 fn response_wait() -> Result<ResponseWait, Box<dyn StdError>> {
     ResponseWait::new(Duration::from_micros(u64::from(WAIT_US)))

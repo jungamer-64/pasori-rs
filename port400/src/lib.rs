@@ -2,7 +2,7 @@
 //!
 //! The caller owns device discovery and supplies an exclusive
 //! [`Transport`](transport::Transport). A reader opens a Transparent Session
-//! and carries FeliCa packets or ISO-DEP blocks within CCID Escape.
+//! for FeliCa packet exchange, ISO-DEP block exchange, and Type V storage reads.
 #![no_std]
 #![forbid(unsafe_code)]
 #![deny(clippy::cast_possible_truncation)]

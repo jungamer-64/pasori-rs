@@ -2,10 +2,12 @@
 
 mod felica;
 mod iso_dep;
+mod type_v;
 
 pub use crate::apdu::ApduError;
 pub use felica::FelicaCard;
 pub use iso_dep::{Activation, IsoDepBlocks, IsoDepCard, READER_FRAME_SIZE};
+pub use type_v::TypeVCard;
 
 use crate::{
     apdu::{self, IccResponsePolicy, Objects},
@@ -205,6 +207,7 @@ enum Session {
 enum Field {
     Off,
     Uncertain,
+    TypeVSelected,
     On {
         profile: Profile,
         cycle_before_poll: bool,
