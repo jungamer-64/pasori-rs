@@ -214,6 +214,56 @@ fn falp_initiator_requests_a_lost_block_before_delivering_in_order() -> Result<(
 }
 
 #[test]
+fn falp_initiator_retransmits_only_a_block_in_the_current_send_window() -> Result<(), Box<dyn Error>>
+{
+    // The driver-derived Speed1 vector allows 249 bytes per message,
+    // including its three-byte header. Type 5 selects a specific block.
+    let mut first = vec![2, 0, 0];
+    first.extend([0x11; 246]);
+    let mut first_resend = first.clone();
+    first_resend[0] = 6;
+    let mut steps = connected_initiator();
+    steps.extend([
+        sent(&falp_data(&first)),
+        sent(&falp_data(&[3, 0, 1, 0x22])),
+        received(RECEIVE_WAIT, &[5, 0, 0]),
+        sent(&falp_data(&first_resend)),
+        received(RECEIVE_WAIT, &[3, 0, 0, 0x33]),
+        sent(&falp_data(&[3, 0, 2, 0x44])),
+        received(RECEIVE_WAIT, &[5, 0, 0]),
+        sent(&falp_farewell(0x101)),
+    ]);
+    let (transport, journal) = Script::new(steps);
+    let mut reader = Reader::new(transport);
+    reader.initialize()?;
+    let card = reader
+        .poll_felica(BitRate::Kbps424, poll_request()?, timeout()?)?
+        .map(Card::new)
+        .ok_or("expected FALP target")?;
+    let mut link = falp_connect(card)?;
+    let mut data = vec![0x11; 246];
+    data.push(0x22);
+    assert_eq!(
+        link.exchange(&data)?,
+        FalpTurn::Exchanged {
+            sent: 247,
+            received: vec![0x33],
+        }
+    );
+    assert!(matches!(
+        link.exchange(&[0x44]),
+        Err(FalpError::Transfer {
+            sent: 1,
+            delivered: false,
+            cause: TransferCause::Violation(Reason::WINDOW),
+            ..
+        })
+    ));
+    assert_eq!(journal.borrow().remaining, 0);
+    Ok(())
+}
+
+#[test]
 fn falp_initiator_reports_a_window_violation_after_sending_farewell() -> Result<(), Box<dyn Error>>
 {
     let mut steps = connected_initiator();
@@ -310,10 +360,12 @@ fn falp_listen(
 }
 
 #[test]
-fn falp_target_accepts_handshake_and_receives_the_first_burst() -> Result<(), Box<dyn Error>> {
+fn falp_target_receives_the_first_burst_after_ignoring_polling() -> Result<(), Box<dyn Error>> {
     let mut steps = falp_listen_steps(b"A");
     steps.extend([
         command(0x90, &falp_data(&response_message()), &[0]),
+        // The D5 89 reply contains status 00 and a FeliCa Polling packet.
+        command(0x88, &[], &[0, 6, 0, 0xff, 0xff, 1, 0]),
         command(0x88, &[], &rf_frame(&falp_data(&[3, 0, 0, b'h', b'i']))),
     ]);
     let (transport, journal) = Script::new(steps);
