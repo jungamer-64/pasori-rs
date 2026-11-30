@@ -1,4 +1,4 @@
-//! An NDEF mapping carried by a Port-100 FeliCa target.
+//! An NDEF mapping carried by a FeliCa target.
 
 mod memory;
 
@@ -113,6 +113,88 @@ pub enum Type3Event {
     FieldOff,
 }
 
+/// Read-only Type 3 packet responder independent of the reader transport.
+/// Only synthetic caller-supplied memory is exposed; write requests cannot
+/// change it. The transport must separately confirm reply delivery and stop.
+#[derive(Debug)]
+pub struct Type3ReadOnly<'m> {
+    idm: Idm,
+    attribute: [u8; BLOCK_BYTES],
+    blocks: u16,
+    message: &'m [u8],
+}
+
+impl<'m> Type3ReadOnly<'m> {
+    /// Validate and prepare the mapping without issuing reader commands.
+    pub fn new(
+        idm: Idm,
+        message: &'m [u8],
+    ) -> Result<Self, Type3EmulationError<core::convert::Infallible>> {
+        Self::prepare(idm, message)
+    }
+
+    fn prepare<E>(idm: Idm, message: &'m [u8]) -> Result<Self, Type3EmulationError<E>> {
+        let blocks = u16::try_from(message.len().div_ceil(BLOCK_BYTES).max(1))
+            .map_err(|_| Type3EmulationError::MessageLength(message.len()))?;
+        let length = Attribute::encode_length(message.len())
+            .ok_or(Type3EmulationError::MessageLength(message.len()))?;
+        if !message.is_empty() {
+            Message::parse(message).map_err(Type3EmulationError::Message)?;
+        }
+        Ok(Self {
+            idm,
+            attribute: attribute(Access::ReadOnly, blocks, WriteFlag::Published, length),
+            blocks,
+            message,
+        })
+    }
+
+    /// Prepare the reply to one complete FeliCa packet.
+    /// `None` leaves unrelated or malformed packets unanswered.
+    pub fn reply(&self, packet: &[u8]) -> Option<Type3Reply> {
+        let (command, body) = addressed_command(self.idm, packet)?;
+        match request(Access::ReadOnly, self.blocks, command, body)? {
+            Ok(Request::Read(elements)) => {
+                read_reply(self.idm, &elements, |block| self.block(block))
+            }
+            Ok(Request::Write(_)) => None,
+            Err(status) => Some(rejected_reply(self.idm, command, status)),
+        }
+    }
+
+    fn block(&self, number: u16) -> [u8; BLOCK_BYTES] {
+        let Some(data) = number.checked_sub(1) else {
+            return self.attribute;
+        };
+        let mut block = [0; BLOCK_BYTES];
+        let start = usize::from(data) * BLOCK_BYTES;
+        if let Some(bytes) = self.message.get(start..) {
+            let length = bytes.len().min(BLOCK_BYTES);
+            block[..length].copy_from_slice(&bytes[..length]);
+        }
+        block
+    }
+}
+
+/// A prepared Type 3 FeliCa reply. Sending the packet is a separate operation.
+#[derive(Debug)]
+pub struct Type3Reply {
+    packet: Vec<u8>,
+    outcome: ReplyOutcome,
+}
+
+impl Type3Reply {
+    /// Complete FeliCa packet, including its length byte.
+    pub fn packet(&self) -> &[u8] {
+        &self.packet
+    }
+
+    /// Whether the packet contains the requested blocks.
+    pub fn is_read(&self) -> bool {
+        matches!(self.outcome, ReplyOutcome::Read)
+    }
+}
+
 /// Passive Type 3 target on Port-100. The reader answers the activation
 /// Polling as configured. The host serves Read Without Encryption through
 /// service `000B` and, for a writable memory, Read and Write Without
@@ -120,7 +202,6 @@ pub enum Type3Event {
 #[derive(Debug)]
 pub struct Type3Target<'r, 'm, T: Transport> {
     target: FelicaTarget<'r, T>,
-    idm: Idm,
     memory: Memory<'m>,
 }
 
@@ -135,19 +216,8 @@ impl<'r, 'm, T: Transport> Type3Target<'r, 'm, T> {
         pmm: [u8; 8],
         message: &'m [u8],
     ) -> Result<Self, Type3EmulationError<T::Error>> {
-        let blocks = u16::try_from(message.len().div_ceil(BLOCK_BYTES).max(1))
-            .map_err(|_| Type3EmulationError::MessageLength(message.len()))?;
-        let length = Attribute::encode_length(message.len())
-            .ok_or(Type3EmulationError::MessageLength(message.len()))?;
-        if !message.is_empty() {
-            Message::parse(message).map_err(Type3EmulationError::Message)?;
-        }
-        let memory = Memory::ReadOnly {
-            attribute: attribute(Access::ReadOnly, blocks, WriteFlag::Published, length),
-            blocks,
-            message,
-        };
-        Self::start(reader, activation, idm, pmm, memory)
+        let memory = Type3ReadOnly::prepare(idm, message)?;
+        Self::start(reader, activation, pmm, Memory::ReadOnly(memory))
     }
 
     /// Configure a writable Type 3 target with the supplied identity and PMm,
@@ -161,24 +231,19 @@ impl<'r, 'm, T: Transport> Type3Target<'r, 'm, T> {
         pmm: [u8; 8],
         memory: &'m mut Type3NdefMemory,
     ) -> Result<Self, Type3EmulationError<T::Error>> {
-        Self::start(reader, activation, idm, pmm, Memory::Writable(memory))
+        Self::start(reader, activation, pmm, Memory::Writable { idm, memory })
     }
 
     fn start(
         reader: &'r mut reader::Reader<T>,
         activation: PollingResponder,
-        idm: Idm,
         pmm: [u8; 8],
         memory: Memory<'m>,
     ) -> Result<Self, Type3EmulationError<T::Error>> {
         let target = reader
-            .listen_felica(activation, idm, pmm, SYSTEM)
+            .listen_felica(activation, memory.idm(), pmm, SYSTEM)
             .map_err(Type3EmulationError::Reader)?;
-        Ok(Self {
-            target,
-            idm,
-            memory,
-        })
+        Ok(Self { target, memory })
     }
 
     /// Borrow the published NDEF bytes, including after a response failure.
@@ -203,14 +268,11 @@ impl<'r, 'm, T: Transport> Type3Target<'r, 'm, T> {
             TargetEvent::Silence => return Ok(Type3Event::Silence),
             TargetEvent::FieldOff => return Ok(Type3Event::FieldOff),
         };
-        let Some((reply, event)) = serve(self.idm, &mut self.memory, command.data()) else {
+        let Some(reply) = self.memory.reply(command.data()) else {
             return Ok(Type3Event::Ignored);
         };
-        command.respond(&reply).map_err(|cause| match event {
-            Type3Event::NdefChanged(change) => Type3EmulationError::NdefResponse { change, cause },
-            _ => Type3EmulationError::Reader(cause),
-        })?;
-        Ok(event)
+        let sent = command.respond(reply.packet());
+        reply.complete(sent)
     }
 
     /// Stop target operation and reinitialize the reader.
@@ -221,55 +283,52 @@ impl<'r, 'm, T: Transport> Type3Target<'r, 'm, T> {
 
 #[derive(Debug)]
 enum Memory<'m> {
-    ReadOnly {
-        attribute: [u8; BLOCK_BYTES],
-        blocks: u16,
-        message: &'m [u8],
+    ReadOnly(Type3ReadOnly<'m>),
+    Writable {
+        idm: Idm,
+        memory: &'m mut Type3NdefMemory,
     },
-    Writable(&'m mut Type3NdefMemory),
 }
 
 impl Memory<'_> {
+    fn idm(&self) -> Idm {
+        match self {
+            Self::ReadOnly(target) => target.idm,
+            Self::Writable { idm, .. } => *idm,
+        }
+    }
+
     fn message(&self) -> Option<&[u8]> {
         match self {
-            Self::ReadOnly { message, .. } => Some(message),
-            Self::Writable(memory) => memory.message(),
+            Self::ReadOnly(target) => Some(target.message),
+            Self::Writable { memory, .. } => memory.message(),
         }
     }
 
-    fn data_blocks(&self) -> u16 {
+    fn reply(&mut self, packet: &[u8]) -> Option<Type3Reply> {
         match self {
-            Self::ReadOnly { blocks, .. } => *blocks,
-            Self::Writable(memory) => memory.data_blocks(),
-        }
-    }
-
-    fn admits(&self, command: u8, service: u16) -> bool {
-        match (command, service) {
-            (READ, READ_SERVICE) => true,
-            (READ | WRITE, WRITE_SERVICE) => matches!(self, Self::Writable(_)),
-            _ => false,
-        }
-    }
-
-    /// Block 0 is the attribute. Data blocks are numbered from 1.
-    fn block(&self, number: u16) -> [u8; BLOCK_BYTES] {
-        match self {
-            Self::ReadOnly {
-                attribute, message, ..
-            } => {
-                let Some(data) = number.checked_sub(1) else {
-                    return *attribute;
+            Self::ReadOnly(target) => target.reply(packet),
+            Self::Writable { idm, memory } => {
+                let (command, body) = addressed_command(*idm, packet)?;
+                let status = match request(Access::ReadWrite, memory.data_blocks(), command, body)?
+                {
+                    Ok(Request::Read(elements)) => {
+                        return read_reply(*idm, &elements, |block| memory.block(block));
+                    }
+                    Ok(Request::Write(writes)) => match memory.write(&writes) {
+                        Ok(change) => {
+                            return Some(Type3Reply {
+                                packet: status_reply(*idm, command, 0, 0),
+                                outcome: change
+                                    .map_or(ReplyOutcome::Written, ReplyOutcome::Published),
+                            });
+                        }
+                        Err(Refused(position)) => Status::at(position, REFUSED),
+                    },
+                    Err(status) => status,
                 };
-                let mut block = [0; BLOCK_BYTES];
-                let start = usize::from(data) * BLOCK_BYTES;
-                if let Some(bytes) = message.get(start..) {
-                    let length = bytes.len().min(BLOCK_BYTES);
-                    block[..length].copy_from_slice(&bytes[..length]);
-                }
-                block
+                Some(rejected_reply(*idm, command, status))
             }
-            Self::Writable(memory) => memory.block(number),
         }
     }
 }
@@ -278,6 +337,16 @@ impl Memory<'_> {
 enum Access {
     ReadOnly,
     ReadWrite,
+}
+
+impl Access {
+    fn admits(self, command: u8, service: u16) -> bool {
+        match (command, service) {
+            (READ, READ_SERVICE) => true,
+            (READ | WRITE, WRITE_SERVICE) => matches!(self, Self::ReadWrite),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -364,8 +433,35 @@ struct Element {
     block: u16,
 }
 
-/// The reply and its disposition, or `None` to leave the packet unanswered.
-fn serve(idm: Idm, memory: &mut Memory<'_>, packet: &[u8]) -> Option<(Vec<u8>, Type3Event)> {
+#[derive(Debug)]
+enum ReplyOutcome {
+    Read,
+    Written,
+    Published(Type3NdefChange),
+    Rejected(Status),
+}
+
+impl Type3Reply {
+    fn complete<E>(
+        self,
+        sent: Result<(), reader::Error<E>>,
+    ) -> Result<Type3Event, Type3EmulationError<E>> {
+        let event = match self.outcome {
+            ReplyOutcome::Read => Type3Event::Read,
+            ReplyOutcome::Written => Type3Event::Written,
+            ReplyOutcome::Published(change) => Type3Event::NdefChanged(change),
+            ReplyOutcome::Rejected(Status { flag1, flag2 }) => {
+                Type3Event::Rejected { flag1, flag2 }
+            }
+        };
+        sent.map(|()| event).map_err(|cause| match event {
+            Type3Event::NdefChanged(change) => Type3EmulationError::NdefResponse { change, cause },
+            _ => Type3EmulationError::Reader(cause),
+        })
+    }
+}
+
+fn addressed_command(idm: Idm, packet: &[u8]) -> Option<(u8, &[u8])> {
     let (&[length, command], body) = packet.split_first_chunk::<2>()?;
     let (identity, body) = body.split_first_chunk::<8>()?;
     if usize::from(length) != packet.len()
@@ -374,39 +470,33 @@ fn serve(idm: Idm, memory: &mut Memory<'_>, packet: &[u8]) -> Option<(Vec<u8>, T
     {
         return None;
     }
-    let status = match request(memory, command, body)? {
-        Ok(Request::Read(elements)) => {
-            let mut reply = Vec::with_capacity(13 + elements.len() * BLOCK_BYTES);
-            reply.extend([0, command + 1]);
-            reply.extend_from_slice(idm.as_bytes());
-            reply.extend([0, 0, u8::try_from(elements.len()).ok()?]);
-            for element in &elements {
-                reply.extend(memory.block(element.block));
-            }
-            reply[0] = u8::try_from(reply.len()).ok()?;
-            return Some((reply, Type3Event::Read));
-        }
-        Ok(Request::Write(writes)) => {
-            let Memory::Writable(memory) = memory else {
-                return None;
-            };
-            match memory.write(&writes) {
-                Ok(change) => {
-                    let event = change.map_or(Type3Event::Written, Type3Event::NdefChanged);
-                    return Some((status_reply(idm, command, 0, 0), event));
-                }
-                Err(Refused(position)) => Status::at(position, REFUSED),
-            }
-        }
-        Err(status) => status,
-    };
-    Some((
-        status_reply(idm, command, status.flag1, status.flag2),
-        Type3Event::Rejected {
-            flag1: status.flag1,
-            flag2: status.flag2,
-        },
-    ))
+    Some((command, body))
+}
+
+fn read_reply(
+    idm: Idm,
+    elements: &[Element],
+    block: impl Fn(u16) -> [u8; BLOCK_BYTES],
+) -> Option<Type3Reply> {
+    let length = u8::try_from(13 + elements.len() * BLOCK_BYTES).ok()?;
+    let mut packet = Vec::with_capacity(usize::from(length));
+    packet.extend([length, READ + 1]);
+    packet.extend_from_slice(idm.as_bytes());
+    packet.extend([0, 0, u8::try_from(elements.len()).ok()?]);
+    for element in elements {
+        packet.extend(block(element.block));
+    }
+    Some(Type3Reply {
+        packet,
+        outcome: ReplyOutcome::Read,
+    })
+}
+
+fn rejected_reply(idm: Idm, command: u8, status: Status) -> Type3Reply {
+    Type3Reply {
+        packet: status_reply(idm, command, status.flag1, status.flag2),
+        outcome: ReplyOutcome::Rejected(status),
+    }
 }
 
 fn status_reply(idm: Idm, command: u8, flag1: u8, flag2: u8) -> Vec<u8> {
@@ -426,7 +516,8 @@ enum Request<'p> {
 /// Parse and check the service and block lists that follow the IDm.
 /// `None` leaves a malformed packet unanswered.
 fn request<'p>(
-    memory: &Memory<'_>,
+    access: Access,
+    data_blocks: u16,
     command: u8,
     body: &'p [u8],
 ) -> Option<Result<Request<'p>, Status>> {
@@ -467,7 +558,7 @@ fn request<'p>(
 
     let (codes, _) = codes.as_chunks::<2>();
     for (position, &code) in (1..).zip(codes) {
-        if !memory.admits(command, u16::from_le_bytes(code)) {
+        if !access.admits(command, u16::from_le_bytes(code)) {
             return Some(Err(Status::at(position, NO_SERVICE)));
         }
     }
@@ -477,7 +568,7 @@ fn request<'p>(
             SERVICE_ORDER
         } else if head & 0x70 != 0 {
             ACCESS_MODE
-        } else if block > memory.data_blocks() {
+        } else if block > data_blocks {
             BLOCK_NUMBER
         } else {
             elements.push(Element { position, block });
@@ -500,4 +591,67 @@ fn request<'p>(
     } else {
         Request::Read(elements)
     }))
+}
+
+#[cfg(test)]
+mod readonly_tests {
+    use super::*;
+
+    #[test]
+    fn transport_independent_readonly_mapping_checks_identity_and_rejects_writes()
+    -> Result<(), Type3EmulationError<core::convert::Infallible>> {
+        let idm = Idm::new([2, 0xfe, 0x7a, 0x53, 0xe1, 0x1c, 0x4d, 0x28]);
+        let message = b"\xD5\x00\x19PaSoRi emulation readback";
+        let memory = Type3ReadOnly::new(idm, message)?;
+        let attr = [&[16, 6][..], idm.as_bytes(), &[1, 0x0b, 0, 1, 0x80, 0]].concat();
+        let expected = [
+            &[29, 7][..],
+            idm.as_bytes(),
+            &[0, 0, 1],
+            &[0x10, 0x0c, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 28, 0, 0x3a],
+        ]
+        .concat();
+        let Some(reply) = memory.reply(&attr) else {
+            panic!("attribute read should produce a reply");
+        };
+        assert!(reply.is_read());
+        assert_eq!(reply.packet(), expected);
+        let data = [
+            &[18, 6][..],
+            idm.as_bytes(),
+            &[1, 0x0b, 0, 2, 0x80, 1, 0x80, 2],
+        ]
+        .concat();
+        let Some(reply) = memory.reply(&data) else {
+            panic!("block read should produce a reply");
+        };
+        assert!(reply.is_read());
+        assert_eq!(
+            reply.packet(),
+            [&[45, 7][..], idm.as_bytes(), &[0, 0, 2], message, &[0; 4]].concat()
+        );
+        let mut wrong = attr.clone();
+        wrong[2] ^= 1;
+        assert!(memory.reply(&wrong).is_none());
+        let write = [
+            &[32, 8][..],
+            idm.as_bytes(),
+            &[1, 9, 0, 1, 0x80, 0],
+            &[0; 16],
+        ]
+        .concat();
+        let Some(rejection) = memory.reply(&write) else {
+            panic!("write to a read-only mapping should produce a rejection");
+        };
+        assert!(!rejection.is_read());
+        assert_eq!(
+            rejection.packet(),
+            [&[12, 9][..], idm.as_bytes(), &[1, 0xa6]].concat()
+        );
+        assert_eq!(
+            memory.reply(&attr).map(|reply| reply.packet),
+            Some(expected)
+        );
+        Ok(())
+    }
 }

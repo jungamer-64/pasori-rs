@@ -2,7 +2,7 @@ mod target;
 
 pub use target::{
     MAX_TYPE3_EMULATED_NDEF_BYTES, Type3EmulationError, Type3Event, Type3NdefChange,
-    Type3NdefMemory, Type3NdefMemoryError, Type3Target,
+    Type3NdefMemory, Type3NdefMemoryError, Type3ReadOnly, Type3Reply, Type3Target,
 };
 
 use super::{Error, UpdateStage, WriteError};
@@ -25,8 +25,14 @@ const WRITE_SERVICE: u16 = 0x0009;
 const BLOCK_BYTES: usize = 16;
 
 /// A selected NFC Forum Type 3 system. Its IDm comes from polling system 12FC.
+/// An uncertain exchange, malformed correlated reply, or failed update
+/// invalidates this tag handle. A new selection is required; no application
+/// packet is replayed.
 #[derive(Debug)]
-pub struct Type3Tag<S: Selection>(Card<S>);
+pub struct Type3Tag<S: Selection> {
+    card: Card<S>,
+    revoked: bool,
+}
 
 impl<S: Selection> Type3Tag<S> {
     /// Take a card whose Polling named system 12FC; any other card is
@@ -34,7 +40,10 @@ impl<S: Selection> Type3Tag<S> {
     /// accessed.
     pub fn new(card: Card<S>) -> Result<Self, Card<S>> {
         if card.selection().poll_request().system() == SYSTEM {
-            Ok(Self(card))
+            Ok(Self {
+                card,
+                revoked: false,
+            })
         } else {
             Err(card)
         }
@@ -50,10 +59,8 @@ impl<S: Selection> Type3Tag<S> {
         let limit = usize::from(attribute.0[1]).min(MAX_READ_BLOCKS);
         while !blocks.is_empty() {
             let batch: Vec<_> = blocks.take(limit).map(BlockAddress::first).collect();
-            let response = self
-                .0
-                .read_without_encryption(&[READ_SERVICE], &batch)
-                .map_err(Error::Exchange)?;
+            let result = self.card.read_without_encryption(&[READ_SERVICE], &batch);
+            let response = result.map_err(|error| self.exchange_failure(error))?;
             for block in response.blocks() {
                 data.extend_from_slice(&block[..(length - data.len()).min(BLOCK_BYTES)]);
             }
@@ -63,6 +70,14 @@ impl<S: Selection> Type3Tag<S> {
 
     /// Replace the message in a writable Type 3 mapping. An empty slice
     /// clears it. The tag's write flag stays set until publication succeeds.
+    ///
+    /// # Errors
+    ///
+    /// [`WriteError::Preparation`] means no write command was attempted.
+    /// Preparation includes reading the attribute block. A malformed or
+    /// uncorrelated reply, or an uncertain reader failure, invalidates the
+    /// selection. A correlated card rejection leaves it usable.
+    /// [`WriteError::Update`] always requires a new selection.
     pub fn write_ndef(
         &mut self,
         message: &[u8],
@@ -85,7 +100,7 @@ impl<S: Selection> Type3Tag<S> {
         let encoded_length = Attribute::encode_length(message.len()).ok_or_else(capacity_error)?;
         let mut blocks = BlockRange::for_bytes(message.len()).map_err(WriteError::Preparation)?;
         self.write_attribute(attribute.update_started())
-            .map_err(|cause| WriteError::update(UpdateStage::Begin, 0, cause))?;
+            .map_err(|cause| self.update_failure(UpdateStage::Begin, 0, cause))?;
         let mut written = 0;
         while !blocks.is_empty() {
             // A long block address uses one extra packet byte. Thirteen
@@ -112,22 +127,25 @@ impl<S: Selection> Type3Tag<S> {
                     }
                 })
                 .collect();
-            self.0
-                .write_without_encryption(&[WRITE_SERVICE], &batch)
-                .map_err(|error| {
-                    WriteError::update(UpdateStage::Data, written, Error::Exchange(error))
-                })?;
+            let result = self.card.write_without_encryption(&[WRITE_SERVICE], &batch);
+            result.map_err(|error| {
+                let cause = self.exchange_failure(error);
+                self.update_failure(UpdateStage::Data, written, cause)
+            })?;
             written = end;
         }
         self.write_attribute(attribute.published(encoded_length))
-            .map_err(|cause| WriteError::update(UpdateStage::Publish, written, cause))
+            .map_err(|cause| self.update_failure(UpdateStage::Publish, written, cause))
     }
 
     fn attribute(&mut self) -> Result<Attribute, Error<felica::Error<S::Error>>> {
-        let response = self
-            .0
-            .read_without_encryption(&[READ_SERVICE], &[BlockAddress::first(0)])
-            .map_err(Error::Exchange)?;
+        if self.revoked {
+            return Err(Error::SelectionUnavailable);
+        }
+        let result = self
+            .card
+            .read_without_encryption(&[READ_SERVICE], &[BlockAddress::first(0)]);
+        let response = result.map_err(|error| self.exchange_failure(error))?;
         let [block] = response.blocks() else {
             return Err(Error::Layout("Type 3 attribute block count"));
         };
@@ -135,15 +153,48 @@ impl<S: Selection> Type3Tag<S> {
     }
 
     fn write_attribute(&mut self, data: [u8; 16]) -> Result<(), Error<felica::Error<S::Error>>> {
-        self.0
-            .write_without_encryption(
-                &[WRITE_SERVICE],
-                &[BlockWrite::Data {
-                    address: BlockAddress::first(0),
-                    data,
-                }],
-            )
-            .map_err(Error::Exchange)
+        let result = self.card.write_without_encryption(
+            &[WRITE_SERVICE],
+            &[BlockWrite::Data {
+                address: BlockAddress::first(0),
+                data,
+            }],
+        );
+        result.map_err(|error| self.exchange_failure(error))
+    }
+
+    fn exchange_failure(
+        &mut self,
+        error: felica::Error<S::Error>,
+    ) -> Error<felica::Error<S::Error>> {
+        // A request rejected before send, or a correlated card status, is
+        // different from an uncertain transfer or an uncorrelated reply.
+        if !matches!(
+            &error,
+            felica::Error::Request(_) | felica::Error::Response(felica::CardError::Status { .. })
+        ) {
+            self.revoke();
+        }
+        Error::Exchange(error)
+    }
+
+    fn revoke(&mut self) {
+        if !self.revoked {
+            self.revoked = true;
+            self.card.require_new_selection();
+        }
+    }
+
+    fn update_failure(
+        &mut self,
+        stage: UpdateStage,
+        acknowledged_bytes: usize,
+        cause: Error<felica::Error<S::Error>>,
+    ) -> WriteError<felica::Error<S::Error>> {
+        // Even a correlated card rejection does not undo an earlier Begin
+        // or Data command. Honor WriteError::Update's re-selection contract.
+        self.revoke();
+        WriteError::update(stage, acknowledged_bytes, cause)
     }
 }
 

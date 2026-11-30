@@ -701,6 +701,12 @@ impl<S: Selection> Card<S> {
             .map_err(Error::Reader)
     }
 
+    /// A higher-level protocol lost response correlation. The next selection
+    /// needs a fresh field cycle; this does not redefine raw Card semantics.
+    pub(crate) fn require_new_selection(&mut self) {
+        self.selection.require_field_cycle();
+    }
+
     /// Authentication changes card state that a new Polling does not clear.
     #[cfg(any(
         feature = "felica-lite-s",

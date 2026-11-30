@@ -149,6 +149,60 @@ mod lite_s {
     }
 
     #[test]
+    fn rcs320_sends_authentication_challenge_before_cycling_field() -> Result<(), Box<dyn Error>> {
+        use reader_script::rcs310::{Script, command, rcs320, rcs320_initialization, wait};
+
+        let poll = PollRequest::new(0x88b4, 0, 0)?;
+        let mut card_identity = [0; 16];
+        card_identity[..8].copy_from_slice(&IDENTITY);
+        card_identity[8..].copy_from_slice(&PMM);
+        let polling_reply = [&[18, 1][..], &card_identity].concat();
+        let challenge = [
+            &[32, 8][..],
+            &IDENTITY,
+            &[1, 9, 0, 1, 0x80, 0x80],
+            &CHALLENGE,
+        ]
+        .concat();
+        let challenge_reply = [&[12, 9][..], &IDENTITY, &[0, 0]].concat();
+        let proof = [
+            &[20, 6][..],
+            &IDENTITY,
+            &[1, 0x0b, 0, 3, 0x80, 0x82, 0x80, 0x90, 0x80, 0x91],
+        ]
+        .concat();
+        let invalid_proof = [
+            &[61, 7][..],
+            &IDENTITY,
+            &[0, 0, 3],
+            &card_identity,
+            &COUNTER,
+            &[0; 16],
+        ]
+        .concat();
+        let mut steps = rcs320_initialization();
+        steps.extend([
+            command(0x5c, &poll.encode(), &polling_reply),
+            command(0x5c, &challenge, &challenge_reply),
+            command(0x5c, &proof, &invalid_proof),
+            command(0x54, &[], &[0]),
+            command(0x5c, &poll.encode(), &polling_reply),
+        ]);
+        let (transport, journal) = Script::new(rcs320(), steps);
+        let mut reader = rcs310::reader::Reader::new(transport);
+        reader.initialize()?;
+        let wait = wait().ok_or("RF wait")?;
+        let selection = reader.poll_felica(poll, wait)?.ok_or("card absent")?;
+        assert!(matches!(
+            Card::new(selection).authenticate_lite_s(&KEY, CHALLENGE),
+            Err(LiteSError::MacMismatch(Stage::CardProof))
+        ));
+        assert!(reader.poll_felica(poll, wait)?.is_some());
+        assert_eq!(journal.borrow().remaining, 0);
+        Ok(())
+    }
+
+    #[test]
     fn invalid_card_proof_never_sends_the_host_proof() -> Result<(), Box<dyn Error>> {
         let mut steps = authentication([0; 8]);
         steps.push(command(0x32, &[1, 0], &[]));
@@ -382,31 +436,187 @@ fn type_three_ndef_preserves_update_progress_and_detects_the_write_flag()
         type_three_update(0, started, [0, 0]),
         type_three_update(1, [0; 16], [0, 0]),
         type_three_update(2, [0; 16], [1, 0xa2]),
+    ]);
+    // WriteError::Update requires a new selection before inspection. The
+    // positive inspection of the interrupted attribute is a new generation.
+    steps.push(command(0x32, &[1, 0], &[]));
+    steps.extend(mode_configuration());
+    steps.extend([
+        idle_receiver(),
+        command(0x4a, &[1, 1, 0, 0x12, 0xfc, 0, 0], &poll_response()),
         type_three_attribute(started),
+    ]);
+    let (transport, journal) = Script::new(steps);
+    let mut reader = Reader::new(transport);
+    reader.initialize()?;
+    {
+        let mut tag = poll_type_three(&mut reader)?;
+        assert!(matches!(
+            tag.write_ndef(&[0; 33]),
+            Err(ndef::WriteError::Preparation(ndef::Error::Capacity {
+                requested: 33,
+                available: 32
+            }))
+        ));
+        assert!(matches!(
+            tag.write_ndef(&[0; 17]),
+            Err(ndef::WriteError::Update {
+                stage: ndef::UpdateStage::Data,
+                acknowledged_bytes: 16,
+                cause: ndef::Error::Exchange(felica::Error::Response(CardError::Status {
+                    flag1: 1,
+                    flag2: 0xa2,
+                })),
+            })
+        ));
+        let sent = journal.borrow().requests.len();
+        assert!(matches!(
+            tag.read_ndef(),
+            Err(ndef::Error::SelectionUnavailable)
+        ));
+        assert!(matches!(
+            tag.write_ndef(&[0; 17]),
+            Err(ndef::WriteError::Preparation(
+                ndef::Error::SelectionUnavailable
+            ))
+        ));
+        assert_eq!(journal.borrow().requests.len(), sent);
+    }
+    let mut fresh = poll_type_three(&mut reader)?;
+    assert!(matches!(
+        fresh.read_ndef(),
+        Err(ndef::Error::WriteInProgress)
+    ));
+    assert_eq!(journal.borrow().remaining, 0);
+    Ok(())
+}
+
+#[test]
+fn type_three_begin_and_publish_rejection_require_fresh_selection() -> Result<(), Box<dyn Error>> {
+    let attribute = [0x10, 1, 1, 0, 2, 0, 0, 0, 0, 0, 1, 0, 0, 3, 0, 0x18];
+    let started = [0x10, 1, 1, 0, 2, 0, 0, 0, 0, 0x0f, 1, 0, 0, 3, 0, 0x27];
+    let published = [0x10, 1, 1, 0, 2, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0x16];
+    for stage in [ndef::UpdateStage::Begin, ndef::UpdateStage::Publish] {
+        let mut steps = initialization(&config_image());
+        steps.extend(mode_configuration());
+        steps.extend([
+            idle_receiver(),
+            command(0x4a, &[1, 1, 0, 0x12, 0xfc, 0, 0], &poll_response()),
+            type_three_attribute(attribute),
+            type_three_update(
+                0,
+                started,
+                if stage == ndef::UpdateStage::Begin {
+                    [1, 0xa2]
+                } else {
+                    [0, 0]
+                },
+            ),
+        ]);
+        if stage == ndef::UpdateStage::Publish {
+            steps.extend([
+                type_three_update(1, [0; 16], [0, 0]),
+                type_three_update(0, published, [1, 0xa2]),
+            ]);
+        }
+        steps.push(command(0x32, &[1, 0], &[]));
+        steps.extend(mode_configuration());
+        steps.extend([
+            idle_receiver(),
+            command(0x4a, &[1, 1, 0, 0x12, 0xfc, 0, 0], &poll_response()),
+            type_three_attribute(started),
+        ]);
+        let (transport, journal) = Script::new(steps);
+        let mut reader = Reader::new(transport);
+        reader.initialize()?;
+        {
+            let mut tag = poll_type_three(&mut reader)?;
+            assert!(matches!(tag.write_ndef(&[0]),Err(ndef::WriteError::Update {
+                stage: actual, acknowledged_bytes, cause:ndef::Error::Exchange(felica::Error::Response(CardError::Status{flag1:1,flag2:0xa2}))
+            }) if actual==stage && acknowledged_bytes==usize::from(stage==ndef::UpdateStage::Publish)));
+            let sent = journal.borrow().requests.len();
+            assert!(matches!(
+                tag.read_ndef(),
+                Err(ndef::Error::SelectionUnavailable)
+            ));
+            assert!(matches!(
+                tag.write_ndef(&[0]),
+                Err(ndef::WriteError::Preparation(
+                    ndef::Error::SelectionUnavailable
+                ))
+            ));
+            assert_eq!(sent, journal.borrow().requests.len());
+        }
+        let mut fresh = poll_type_three(&mut reader)?;
+        // Synthetic inspection only; a Begin rejection does not assert the
+        // physical write flag. The fixture represents one possible state.
+        assert!(matches!(
+            fresh.read_ndef(),
+            Err(ndef::Error::WriteInProgress)
+        ));
+        assert_eq!(journal.borrow().remaining, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn type_three_correlated_read_status_does_not_revoke_selection() -> Result<(), Box<dyn Error>> {
+    let mut steps = initialization(&config_image());
+    steps.extend(mode_configuration());
+    let mut denied = type_three_attribute([0; 16]);
+    denied.answer = Answer::Data(vec![0, 12, 7, 1, 2, 3, 4, 5, 6, 7, 8, 1, 0xa2]);
+    steps.extend([
+        idle_receiver(),
+        command(0x4a, &[1, 1, 0, 0x12, 0xfc, 0, 0], &poll_response()),
+        denied,
+        type_three_attribute([0x10, 1, 1, 0, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0x15]),
     ]);
     let (transport, journal) = Script::new(steps);
     let mut reader = Reader::new(transport);
     reader.initialize()?;
     let mut tag = poll_type_three(&mut reader)?;
     assert!(matches!(
-        tag.write_ndef(&[0; 33]),
-        Err(ndef::WriteError::Preparation(ndef::Error::Capacity {
-            requested: 33,
-            available: 32
-        }))
-    ));
-    assert!(matches!(
-        tag.write_ndef(&[0; 17]),
-        Err(ndef::WriteError::Update {
-            stage: ndef::UpdateStage::Data,
-            acknowledged_bytes: 16,
-            cause: ndef::Error::Exchange(felica::Error::Response(CardError::Status {
+        tag.read_ndef(),
+        Err(ndef::Error::Exchange(felica::Error::Response(
+            CardError::Status {
                 flag1: 1,
-                flag2: 0xa2,
-            })),
-        })
+                flag2: 0xa2
+            }
+        )))
     ));
-    assert!(matches!(tag.read_ndef(), Err(ndef::Error::WriteInProgress)));
+    assert!(tag.read_ndef()?.is_empty());
+    assert_eq!(journal.borrow().remaining, 0);
+    Ok(())
+}
+
+#[test]
+fn type_three_write_preparation_can_invalidate_selection() -> Result<(), Box<dyn Error>> {
+    let mut steps = initialization(&config_image());
+    steps.extend(mode_configuration());
+    let mut wrong_card = type_three_attribute([0; 16]);
+    wrong_card.answer = Answer::Data(vec![0, 12, 7, 0xff, 2, 3, 4, 5, 6, 7, 8, 1, 0xa2]);
+    steps.extend([
+        idle_receiver(),
+        command(0x4a, &[1, 1, 0, 0x12, 0xfc, 0, 0], &poll_response()),
+        wrong_card,
+    ]);
+    let (transport, journal) = Script::new(steps);
+    let mut reader = Reader::new(transport);
+    reader.initialize()?;
+    let mut tag = poll_type_three(&mut reader)?;
+
+    assert!(matches!(
+        tag.write_ndef(&[0]),
+        Err(ndef::WriteError::Preparation(ndef::Error::Exchange(
+            felica::Error::Response(CardError::IdentityMismatch { .. })
+        )))
+    ));
+    let sent = journal.borrow().requests.len();
+    assert!(matches!(
+        tag.read_ndef(),
+        Err(ndef::Error::SelectionUnavailable)
+    ));
+    assert_eq!(journal.borrow().requests.len(), sent);
     assert_eq!(journal.borrow().remaining, 0);
     Ok(())
 }
@@ -792,7 +1002,7 @@ fn changing_rf_wait_updates_reader_timer_without_reapplying_mode() -> Result<(),
 }
 
 #[test]
-fn rf_error_0b_settles_before_a_following_exchange() -> Result<(), Box<dyn Error>> {
+fn rf_error_0b_settles_before_reselection_and_fresh_exchange() -> Result<(), Box<dyn Error>> {
     let mut steps = initialization(&config_image());
     steps.extend(mode_configuration());
     steps.push(idle_receiver());
@@ -805,6 +1015,14 @@ fn rf_error_0b_settles_before_a_following_exchange() -> Result<(), Box<dyn Error
     args.extend_from_slice(&IDENTITY);
     args.extend_from_slice(&[1, 0x8b, 0x1a, 1, 0x80, 0]);
     steps.push(command(0xa0, &args, &[0x4b]));
+    steps.push(command(0x32, &[1, 0], &[]));
+    steps.extend(mode_configuration());
+    steps.push(idle_receiver());
+    steps.push(command(
+        0x4a,
+        &[1, 1, 0, 0x12, 0x34, 1, 0],
+        &poll_response(),
+    ));
     let mut reply = vec![0, 29, 7];
     reply.extend_from_slice(&IDENTITY);
     reply.extend_from_slice(&[0, 0, 1]);
@@ -825,6 +1043,16 @@ fn rf_error_0b_settles_before_a_following_exchange() -> Result<(), Box<dyn Error
         .borrow()
         .last_read_completed
         .ok_or("missing error response time")?;
+    let count = journal.borrow().requests.len();
+    assert!(matches!(
+        card.read_without_encryption(&[0x1a8b], &[BlockAddress::first(0)]),
+        Err(felica::Error::Reader(ReaderError::NotInitialized))
+    ));
+    assert_eq!(journal.borrow().requests.len(), count);
+    let mut card = reader
+        .poll_felica(BitRate::Kbps212, poll_request()?, timeout()?)?
+        .map(Card::new)
+        .ok_or("fresh card absent")?;
     assert_eq!(
         card.read_without_encryption(&[0x1a8b], &[BlockAddress::first(0)])?
             .blocks(),
@@ -833,7 +1061,7 @@ fn rf_error_0b_settles_before_a_following_exchange() -> Result<(), Box<dyn Error
     let next_request = journal
         .borrow()
         .request_times
-        .last()
+        .get(count)
         .copied()
         .ok_or("missing subsequent request time")?;
     assert!(next_request >= reply_completed + Duration::from_millis(10));

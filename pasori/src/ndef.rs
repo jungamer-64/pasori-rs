@@ -12,7 +12,7 @@ pub use message::{Message, MessageError, MessageErrorKind, Record, RecordType};
 pub use type1::{Type1Error, Type1WriteError};
 pub use type3::{
     MAX_TYPE3_EMULATED_NDEF_BYTES, TYPE3_POLLING, Type3EmulationError, Type3Event, Type3NdefChange,
-    Type3NdefMemory, Type3NdefMemoryError, Type3Tag, Type3Target,
+    Type3NdefMemory, Type3NdefMemoryError, Type3ReadOnly, Type3Reply, Type3Tag, Type3Target,
 };
 pub use type4::{
     MAX_TYPE4_EMULATED_NDEF_BYTES, Type4EmulationError, Type4Event, Type4NdefChange, Type4NdefFile,
@@ -26,6 +26,10 @@ use core::fmt;
 pub enum Error<E> {
     /// RF or reader exchange failed.
     Exchange(E),
+    /// The selected Type 3 session lost response correlation, encountered
+    /// an uncertain exchange failure, or failed an update. Select the tag
+    /// again before access.
+    SelectionUnavailable,
     /// The tag or its mapping version is outside this operation's profile.
     UnsupportedMapping,
     /// This operation requires read access without authentication.
@@ -60,6 +64,9 @@ impl<E: fmt::Debug> fmt::Display for Error<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Exchange(_) => f.write_str("tag exchange failed"),
+            Self::SelectionUnavailable => {
+                f.write_str("Type 3 selection requires a new polling session")
+            }
             Self::UnsupportedMapping => f.write_str("unsupported NDEF mapping"),
             Self::ReadAccess => f.write_str("NDEF data is not readable without authentication"),
             Self::WriteAccess => f.write_str("NDEF data is not writable without authentication"),

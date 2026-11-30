@@ -11,7 +11,9 @@ use pasori::{
     port100::reader::{BitRate, Error, PollingResponder, Reader, TargetWait},
     type2::{Type2EmulationError, Type2Event, Type2Target},
 };
-use reader_script::port100::{Script, Step, command, initialization, initialization_with};
+use reader_script::port100::{
+    Script, Step, command, initialization, initialization_with, tg_comm_rf,
+};
 use std::{error::Error as StdError, num::NonZeroU16, time::Duration};
 
 const MESSAGE: [u8; 3] = [0xd0, 0, 0];
@@ -33,22 +35,7 @@ fn configure(rate: u8) -> [Step; 2] {
 fn exchange(parameters: &[u8; 24], mdaa: u8, transmit: &[u8], reply: &[u8]) -> Step {
     // Send-only and receive-only forms from the split Type 3 capture.
     let receive = if transmit.is_empty() { WAIT_MS } else { 0 };
-    exchange_receiving(parameters, mdaa, receive, transmit, reply)
-}
-
-fn exchange_receiving(
-    parameters: &[u8; 24],
-    mdaa: u8,
-    receive_ms: u16,
-    transmit: &[u8],
-    reply: &[u8],
-) -> Step {
-    let mut args = vec![0, 0, 0xff, 0xff, mdaa];
-    args.extend_from_slice(parameters);
-    args.extend([0, 0]);
-    args.extend(receive_ms.to_le_bytes());
-    args.extend_from_slice(transmit);
-    command(0x48, &args, reply)
+    tg_comm_rf(parameters, mdaa, receive, transmit, reply)
 }
 
 #[test]
@@ -264,7 +251,7 @@ fn a_felica_target_keeps_a_frame_received_at_the_initiators_rate_with_its_respon
             &felica_frame(0x0c, 3, &attribute_read()),
         ),
         // The response arms reception, which captures the next 212 kbps packet.
-        exchange_receiving(
+        tg_comm_rf(
             &parameters,
             0,
             WAIT_MS,
