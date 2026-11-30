@@ -7,6 +7,7 @@
 
 mod dep;
 mod dep_profile;
+mod felica;
 mod iso_dep;
 mod settings;
 mod target;
@@ -15,6 +16,7 @@ mod type_b;
 
 pub use dep::PassiveDepLink;
 pub use dep_profile::{DepError, MAX_DEP_PAYLOAD_BYTES};
+pub use felica::{FelicaCard, FelicaPoll};
 pub use iso_dep::{Activation, IsoDepBlocks, IsoDepCard, READER_FRAME_SIZE};
 pub use target::{
     DepTargetEvent, FelicaTarget, IsoDepATarget, PassiveDepTarget, PollingResponder, TargetCommand,
@@ -25,7 +27,7 @@ pub use type_a::{TypeACard, TypeASelection};
 use crate::transport::{Failure, Link, Progress, TransactionError, Transport};
 use alloc::vec::Vec;
 use core::{error, fmt, time::Duration};
-use felica_packet::{PacketError, PollRequest, PollResponse, Selection};
+use felica_packet::{CandidateError, PacketError, SystemMatchError};
 use iso14443::{nfca, nfcb};
 use settings::{Firmware, Settings};
 
@@ -70,6 +72,10 @@ pub enum Error<E> {
     /// A FeliCa reply was malformed. The packet that caused it was sent and
     /// may have taken effect.
     FelicaResponse(PacketError),
+    /// The requested Polling response could not be selected.
+    PollingCandidate(CandidateError),
+    /// Reselection could not correlate the Polling response.
+    SystemMatch(SystemMatchError),
     /// No card reply arrived within the wait. The card may have received the
     /// frame and taken effect; the reader remains usable.
     NoResponse,
@@ -84,7 +90,7 @@ pub enum Error<E> {
     TypeB(nfcb::Error),
     /// A card reply did not have the layout its command requires.
     CardReply(&'static str),
-    /// An NFC-A reply that requires whole bytes reported this final bit count.
+    /// An RF reply that requires whole bytes reported this final bit count.
     CardReplyBitCount(u8),
     /// A card reply that the host checks failed its CRC.
     CardCrc,
@@ -119,6 +125,8 @@ impl<E: fmt::Debug> fmt::Display for Error<E> {
             Self::FelicaResponse(_) => {
                 f.write_str("FeliCa response failed; the command may have taken effect")
             }
+            Self::PollingCandidate(error) => error.fmt(f),
+            Self::SystemMatch(error) => error.fmt(f),
             Self::NoResponse => f.write_str("no card reply; the command may have taken effect"),
             Self::NoInitiator => f.write_str("no initiator command received within the wait"),
             Self::TargetFieldOff => f.write_str("the initiator's RF field went off"),
@@ -128,7 +136,7 @@ impl<E: fmt::Debug> fmt::Display for Error<E> {
             Self::CardReplyBitCount(bits) => {
                 write!(
                     f,
-                    "expected 8 bits in the last NFC-A reply byte, received {bits}"
+                    "expected 8 bits in the last RF reply byte, received {bits}"
                 )
             }
             Self::CardCrc => f.write_str("card reply failed its CRC"),
@@ -146,6 +154,8 @@ impl<E: error::Error + 'static> error::Error for Error<E> {
         match self {
             Self::Transaction(error) => Some(error),
             Self::FelicaRequest(error) | Self::FelicaResponse(error) => Some(error),
+            Self::PollingCandidate(error) => Some(error),
+            Self::SystemMatch(error) => Some(error),
             Self::TypeA(error) => Some(error),
             Self::TypeB(error) => Some(error),
             _ => None,
@@ -540,120 +550,6 @@ impl<T: Transport> Reader<T> {
                 Err(Error::RfStatus(status))
             }
         }
-    }
-
-    /// Select one FeliCa card at `rate`. The returned card exclusively
-    /// borrows this reader, and its exchanges wait as long as this Polling.
-    ///
-    /// Returns `None` when no card replies within `wait`. The reader receives
-    /// one reply; time slots are carried in the packet, but how the reader
-    /// handles several answering cards is not established here.
-    ///
-    /// # Errors
-    ///
-    /// Requires initialization. An RF failure or a malformed polling
-    /// response requires a field cycle before the next selection.
-    pub fn poll_felica(
-        &mut self,
-        rate: BitRate,
-        request: PollRequest,
-        wait: ResponseWait,
-    ) -> Result<Option<FelicaCard<'_, T>>, Error<T::Error>> {
-        let settings = Settings::Felica(rate);
-        self.configure(settings)?;
-        let packet = match self.felica_exchange(settings, &request.encode(), wait) {
-            Ok(Some(packet)) => packet,
-            Ok(None) => return Ok(None),
-            Err(error) => {
-                self.require_field_cycle();
-                return Err(error);
-            }
-        };
-        match PollResponse::parse(&packet) {
-            Ok(observation) => Ok(Some(FelicaCard {
-                reader: self,
-                rate,
-                request,
-                observation,
-                wait,
-                usable: true,
-            })),
-            Err(error) => {
-                self.require_field_cycle();
-                Err(Error::FelicaResponse(error))
-            }
-        }
-    }
-
-    /// Carry one FeliCa packet and return the card's packet, whose length
-    /// byte has been checked.
-    fn felica_exchange(
-        &mut self,
-        settings: Settings,
-        packet: &[u8],
-        wait: ResponseWait,
-    ) -> Result<Option<Vec<u8>>, Error<T::Error>> {
-        let Some(received) = self.transceive(settings, packet, wait)? else {
-            return Ok(None);
-        };
-        let packet = received.whole_bytes()?;
-        felica_packet::validate_length(&packet, 2).map_err(Error::FelicaResponse)?;
-        Ok(Some(packet))
-    }
-}
-
-/// Selected FeliCa card whose operation authority is tied to one reader borrow.
-///
-/// [`Selection::exchange_packet`] carries one packet with InCommRF and waits
-/// as long as the Polling that selected the card; a missing reply is
-/// [`Error::NoResponse`]. Any uncertain exchange failure revokes this
-/// handle. A new selection must cycle the field (or initialize after a
-/// transport failure); a malformed request rejected before send is correctable.
-#[derive(Debug)]
-pub struct FelicaCard<'a, T: Transport> {
-    reader: &'a mut Reader<T>,
-    rate: BitRate,
-    request: PollRequest,
-    observation: PollResponse,
-    wait: ResponseWait,
-    usable: bool,
-}
-
-impl<T: Transport> Selection for FelicaCard<'_, T> {
-    type Error = Error<T::Error>;
-
-    fn max_packet_len(&self) -> usize {
-        MAX_FRAME_BYTES.min(usize::from(u8::MAX))
-    }
-
-    fn poll_request(&self) -> PollRequest {
-        self.request
-    }
-
-    /// IDm is a session address, not a universal persistent ID.
-    fn poll_response(&self) -> &PollResponse {
-        &self.observation
-    }
-
-    fn exchange_packet(&mut self, packet: &[u8]) -> Result<Vec<u8>, Error<T::Error>> {
-        if !self.usable {
-            return Err(Error::FieldReset);
-        }
-        felica_packet::validate_length(packet, 2).map_err(Error::FelicaRequest)?;
-        self.usable = false;
-        let result = self
-            .reader
-            .felica_exchange(Settings::Felica(self.rate), packet, self.wait)
-            .and_then(|reply| reply.ok_or(Error::NoResponse));
-        self.usable = result.is_ok();
-        if !self.usable {
-            self.reader.require_field_cycle();
-        }
-        result
-    }
-
-    fn require_field_cycle(&mut self) {
-        self.reader.require_field_cycle();
     }
 }
 

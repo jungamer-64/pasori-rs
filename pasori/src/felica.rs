@@ -8,6 +8,8 @@ use felica_packet::{Idm, Selection};
 
 mod discovery;
 pub use discovery::{KeyVersion, SpecificationVersion, V2KeyVersions, ValueLimitedPurseProperty};
+use felica_packet::ReselectSystem;
+pub use felica_packet::SystemCode;
 
 #[cfg(feature = "felica-lite-s")]
 pub mod lite_s;
@@ -594,6 +596,23 @@ impl<E: core::error::Error + 'static> core::error::Error for Error<E> {
 #[derive(Debug)]
 pub struct Card<S: Selection> {
     selection: S,
+}
+
+impl<S: ReselectSystem> Card<S> {
+    /// Consume this card and select a specific system using a fresh RF field.
+    /// The new selection uses the IDm and PMm reported by that system.
+    /// Returns `None` when no Polling response matches the previous IDm.
+    /// A system can answer even when Request System Code did not list it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reader's failure if field cycling, Polling, or response
+    /// correlation fails. The original selection is consumed on every outcome.
+    pub fn reselect_system(self, system: SystemCode) -> Result<Option<Self>, S::Error> {
+        self.selection
+            .reselect_system(system)
+            .map(|selection| selection.map(Self::new))
+    }
 }
 
 impl<S: Selection> Card<S> {

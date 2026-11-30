@@ -1,13 +1,14 @@
 //! FeliCa protocols over a Port-110 reader, with independent response construction.
 
-use felica_packet::PollRequest;
+use felica_packet::{PollRequest, Selection};
 use pasori::{
     felica::{self, Card},
     ndef::{TYPE3_POLLING, Type3Tag},
 };
-use port110::reader::{ConnectionParameters, Error as ReaderError, Reader};
+use port110::reader::{BitRate, ConnectionParameters, Error as ReaderError, Reader};
 use reader_script::port110::{
-    IDENTITY, Script, Step, WAIT_UNITS, in_comm_rf, initialization, polling_reply, wait,
+    FELICA_212, FELICA_424, IDENTITY, Script, Step, WAIT_UNITS, command, in_comm_rf,
+    initialization, polling_reply, rate_configuration, wait,
 };
 use std::error::Error;
 
@@ -31,6 +32,45 @@ fn read(block: u8, data: [u8; 16]) -> Step {
     reply.extend([0, 0, 1]);
     reply.extend(data);
     in_comm_rf(WAIT_UNITS, &request, 0, &reply)
+}
+
+#[test]
+fn negotiates_the_chosen_candidate_and_switches_systems_from_212() -> Result<(), Box<dyn Error>> {
+    let mut alternate = polling_reply();
+    alternate[0] = 20;
+    alternate[2] = 0x04;
+    alternate.extend([0, 0x83]);
+    let mut switched = polling_reply();
+    switched[2] = 0x24;
+    let mut steps = vec![in_comm_rf(
+        WAIT_UNITS,
+        &[6, 0, 0xff, 0xff, 2, 3],
+        0,
+        &[polling_reply(), alternate].concat(),
+    )];
+    steps.extend(rate_configuration(FELICA_424));
+    steps.push(command(0x06, &[0], &[0]));
+    steps.extend(rate_configuration(FELICA_212));
+    steps.push(in_comm_rf(
+        WAIT_UNITS,
+        &[6, 0, 0x12, 0xfc, 1, 3],
+        0,
+        &switched,
+    ));
+    let mut reader = reader(steps)?;
+    let poll = reader
+        .poll_felica_candidates(PollRequest::new(0xffff, 2, 3)?, wait().ok_or("wait")?)?
+        .ok_or("card absent")?;
+    assert_eq!(poll.responses().len(), 2);
+    let selection = poll.select(1)?;
+    assert_eq!(selection.rate(), BitRate::Kbps424);
+    let system = felica::SystemCode::new(0x12fc).ok_or("system code")?;
+    let card = Card::new(selection)
+        .reselect_system(system)?
+        .ok_or("system absent")?;
+    assert_eq!(card.selection().rate(), BitRate::Kbps212);
+    assert_eq!(card.selection().poll_response().idm.as_bytes()[0], 0x24);
+    Ok(())
 }
 
 #[test]

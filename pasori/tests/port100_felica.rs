@@ -1,14 +1,14 @@
 //! FeliCa protocols over a Port-100 reader, with independent response construction.
 
-use felica_packet::PollRequest;
+use felica_packet::{PollRequest, Selection};
 use pasori::{
     felica::{self, Card},
     ndef::{TYPE3_POLLING, Type3Tag},
 };
 use port100::reader::{BitRate, Error as ReaderError, Reader};
 use reader_script::port100::{
-    IDENTITY, Script, Step, WAIT_UNITS, felica_212_configuration, in_comm_rf, initialization,
-    polling_reply, wait,
+    IDENTITY, Script, Step, WAIT_UNITS, command, felica_212_configuration, field_off, in_comm_rf,
+    initialization, polling_reply, wait,
 };
 use std::error::Error;
 
@@ -33,6 +33,103 @@ fn read(block: u8, data: [u8; 16]) -> Step {
     reply.extend([0, 0, 1]);
     reply.extend(data);
     in_comm_rf(WAIT_UNITS, &request, 0, &reply)
+}
+
+#[test]
+fn selects_a_later_polling_candidate_and_reacquires_its_other_system() -> Result<(), Box<dyn Error>>
+{
+    let original = [0x04, 2, 3, 4, 5, 6, 7, 8];
+    let switched = [0x24, 2, 3, 4, 5, 6, 7, 8];
+    let mut second = polling_reply();
+    second[2..10].copy_from_slice(&original);
+    let switched_reply = [&[20, 1][..], &switched, &[0x80; 8], &[0x12, 0xfc]].concat();
+    let presence_request = [&[10, 4][..], &switched].concat();
+    let presence_reply = [&[11, 5][..], &switched, &[0]].concat();
+    let mut steps = vec![
+        command(0x02, &[0x03, 1], &[0]),
+        in_comm_rf(
+            WAIT_UNITS,
+            &[6, 0, 0xff, 0xff, 0, 3],
+            0,
+            &[polling_reply(), second].concat(),
+        ),
+        command(0x02, &[0x03, 0], &[0]),
+    ];
+    steps.extend(field_off());
+    steps.extend(felica_212_configuration());
+    steps.extend([
+        command(0x02, &[0x03, 1], &[0]),
+        in_comm_rf(
+            WAIT_UNITS,
+            &[6, 0, 0x12, 0xfc, 1, 3],
+            0,
+            &[polling_reply(), switched_reply].concat(),
+        ),
+        command(0x02, &[0x03, 0], &[0]),
+        in_comm_rf(WAIT_UNITS, &presence_request, 0, &presence_reply),
+    ]);
+    let mut reader = reader(steps)?;
+    let poll = reader
+        .poll_felica_candidates(
+            BitRate::Kbps212,
+            PollRequest::new(0xffff, 0, 3)?,
+            wait().ok_or("wait")?,
+        )?
+        .ok_or("card absent")?;
+    let [first, second] = poll.responses() else {
+        return Err("expected two candidates".into());
+    };
+    assert_eq!(first.idm.as_bytes(), &IDENTITY);
+    assert_eq!(second.idm.as_bytes(), &original);
+    let card = Card::new(poll.select(1)?);
+    let system = felica::SystemCode::new(0x12fc).ok_or("system code")?;
+    let mut card = card.reselect_system(system)?.ok_or("system absent")?;
+    let observation = card.selection().poll_response();
+    assert_eq!(observation.idm.as_bytes(), &switched);
+    assert_eq!(observation.pmm, [0x80; 8]);
+    assert_eq!(card.selection().poll_request().system(), 0x12fc);
+    assert_eq!(card.request_response()?, 0);
+    Ok(())
+}
+
+#[test]
+fn unconfirmed_polling_settings_cannot_publish_a_selection() -> Result<(), Box<dyn Error>> {
+    let request = [6, 0, 0xff, 0xff, 0, 3];
+    let mut steps = vec![
+        command(0x02, &[0x03, 1], &[0]),
+        in_comm_rf(WAIT_UNITS, &request, 0, &polling_reply()),
+        command(0x02, &[0x03, 0], &[1]),
+    ];
+    steps.extend(field_off());
+    steps.extend(felica_212_configuration());
+    steps.extend([
+        command(0x02, &[0x03, 1], &[0]),
+        in_comm_rf(WAIT_UNITS, &request, RECEIVE_TIMEOUT, &[]),
+        command(0x02, &[0x03, 0], &[0]),
+        in_comm_rf(WAIT_UNITS, &[6, 0, 0xff, 0xff, 0, 0], 0, &polling_reply()),
+    ]);
+    let mut reader = reader(steps)?;
+    let wait = wait().ok_or("wait")?;
+    let rate = BitRate::Kbps212;
+    let multiple = PollRequest::new(0xffff, 0, 3)?;
+    assert!(matches!(
+        reader.poll_felica_candidates(rate, multiple, wait),
+        Err(ReaderError::CommandStatus {
+            command: 0x02,
+            status: 1
+        })
+    ));
+    assert!(
+        reader
+            .poll_felica_candidates(rate, multiple, wait)?
+            .is_none()
+    );
+    assert!(
+        reader
+            .poll_felica(rate, PollRequest::new(0xffff, 0, 0)?, wait)?
+            .is_some()
+    );
+    Ok(())
 }
 
 #[test]

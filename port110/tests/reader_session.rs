@@ -2,7 +2,7 @@
 //!
 //! These model command/response contracts, not physical device operation.
 
-use felica_packet::{PollRequest, Selection};
+use felica_packet::{CandidateError, PollRequest, Selection};
 use port110::{
     reader::{BitRate, ConnectionParameters, Error, Reader, ReaderInfo, ResponseWait},
     transport::{Failure, Progress},
@@ -240,6 +240,29 @@ fn the_first_of_several_polling_responses_selects_the_card() -> TestResult {
         .poll_felica(wildcard()?, card_wait()?)?
         .ok_or("card absent")?;
     assert_eq!(card.poll_response().idm.as_bytes(), &IDENTITY);
+    Ok(())
+}
+
+#[test]
+fn malformed_tail_and_out_of_range_selection_publish_no_card() -> TestResult {
+    let malformed = [polling_reply().as_slice(), &[20, 1, 9]].concat();
+    let (mut reader, journal) = initialized(vec![
+        polling(0, &malformed),
+        command(0x06, &[0], &[0]),
+        polling(0, &polling_reply()),
+    ])?;
+    assert!(matches!(
+        reader.poll_felica(wildcard()?, card_wait()?),
+        Err(Error::FelicaResponse(_))
+    ));
+    let poll = reader
+        .poll_felica_candidates(wildcard()?, card_wait()?)?
+        .ok_or("card absent")?;
+    assert!(matches!(
+        poll.select(1),
+        Err(Error::PollingCandidate(CandidateError::Index(1)))
+    ));
+    assert_eq!(journal.borrow().remaining, 0);
     Ok(())
 }
 

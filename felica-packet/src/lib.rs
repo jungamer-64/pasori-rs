@@ -39,6 +39,26 @@ impl fmt::Display for Idm {
     }
 }
 
+/// A system code that can be addressed without a Polling wildcard.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SystemCode(u16);
+
+impl SystemCode {
+    /// Return `None` if either byte is the Polling wildcard `FF`.
+    pub const fn new(code: u16) -> Option<Self> {
+        let [high, low] = code.to_be_bytes();
+        if high == 0xff || low == 0xff {
+            return None;
+        }
+        Some(Self(code))
+    }
+
+    /// The numeric system code.
+    pub const fn get(self) -> u16 {
+        self.0
+    }
+}
+
 /// Polling parameters outside the values the Polling command defines.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PollRequestError {
@@ -153,6 +173,20 @@ impl PollRequest {
         self.request
     }
 
+    /// Total number of response slots in this Polling exchange.
+    pub const fn slot_count(self) -> u8 {
+        self.slots + 1
+    }
+
+    /// Address a specific system and request its code, keeping the slot selector.
+    pub const fn for_system(self, system: SystemCode) -> Self {
+        Self {
+            system: system.get(),
+            request: 1,
+            slots: self.slots,
+        }
+    }
+
     /// Encode the six-byte card command, without CRC or reader timeout fields.
     pub fn encode(self) -> [u8; 6] {
         let [high, low] = self.system.to_be_bytes();
@@ -219,6 +253,150 @@ impl PollResponse {
     }
 }
 
+/// The complete, nonempty list of Polling responses reported in one exchange.
+#[derive(Debug)]
+pub struct PollResponses(Vec<PollResponse>);
+
+impl PollResponses {
+    /// Decode concatenated Polling packets in their reported order.
+    ///
+    /// # Errors
+    ///
+    /// Rejects empty input and malformed packets anywhere in the response.
+    pub fn parse(mut input: &[u8]) -> Result<Self, PacketError> {
+        let mut responses = Vec::new();
+        loop {
+            let length = usize::from(input.first().copied().unwrap_or(0));
+            let (packet, rest) = input.split_at_checked(length).ok_or(PacketError::Length {
+                expected: length,
+                actual: input.len(),
+            })?;
+            responses.push(PollResponse::parse(packet)?);
+            if rest.is_empty() {
+                return Ok(Self(responses));
+            }
+            input = rest;
+        }
+    }
+
+    /// Responses in the order reported by the reader.
+    pub fn as_slice(&self) -> &[PollResponse] {
+        &self.0
+    }
+
+    /// Get the response at a zero-based index for addressed card commands.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an out-of-range index and duplicate full IDm values, since an
+    /// addressed command cannot distinguish the cards reporting those values.
+    pub fn candidate(&self, index: usize) -> Result<PollResponse, CandidateError> {
+        let response = *self.0.get(index).ok_or(CandidateError::Index(index))?;
+        let duplicate = self
+            .0
+            .iter()
+            .enumerate()
+            .any(|(position, other)| position != index && other.idm == response.idm);
+        if duplicate {
+            return Err(CandidateError::DuplicateIdm(response.idm));
+        }
+        Ok(response)
+    }
+
+    /// Find a unique candidate for a system-specific Polling request.
+    ///
+    /// Compare the lower 60 bits of the previous IDm with each response,
+    /// ignoring the system number in the high nibble. This is correlation
+    /// within a Polling sequence. IDm is unauthenticated and can change.
+    /// Request Data may be absent. When present, it must report the requested
+    /// system code.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if multiple responses match the IDm or the matching
+    /// response reports a different system code.
+    pub fn system_candidate(
+        &self,
+        previous: Idm,
+        system: SystemCode,
+    ) -> Result<Option<usize>, SystemMatchError> {
+        let previous = u64::from_be_bytes(*previous.as_bytes());
+        let mut matches = self.0.iter().enumerate().filter(|(_, response)| {
+            let current = u64::from_be_bytes(*response.idm.as_bytes());
+            const WITHOUT_SYSTEM_NUMBER: u64 = u64::MAX >> 4;
+            (previous ^ current) & WITHOUT_SYSTEM_NUMBER == 0
+        });
+        let Some((index, response)) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.next().is_some() {
+            return Err(SystemMatchError::AmbiguousIdm);
+        }
+        if let Some(data) = response.request_data {
+            let reported = u16::from_be_bytes(data);
+            if reported != system.get() {
+                return Err(SystemMatchError::SystemCode {
+                    requested: system,
+                    reported,
+                });
+            }
+        }
+        Ok(Some(index))
+    }
+}
+
+/// A Polling response cannot be used for addressed exchanges.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CandidateError {
+    /// No Polling response exists at this index.
+    Index(usize),
+    /// Several Polling responses carry this same IDm.
+    DuplicateIdm(Idm),
+}
+
+impl fmt::Display for CandidateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Index(index) => write!(f, "no FeliCa polling response at index {index}"),
+            Self::DuplicateIdm(idm) => write!(f, "several polling responses carry IDm {idm}"),
+        }
+    }
+}
+
+impl core::error::Error for CandidateError {}
+
+/// A response could not be correlated with a requested system on the card.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SystemMatchError {
+    /// More than one response matched the lower 60 bits of the IDm.
+    AmbiguousIdm,
+    /// The matching response carried a different system code.
+    SystemCode {
+        /// Code addressed by Polling.
+        requested: SystemCode,
+        /// Code returned in Request Data.
+        reported: u16,
+    },
+}
+
+impl fmt::Display for SystemMatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AmbiguousIdm => f.write_str("several polling responses match the card identity"),
+            Self::SystemCode {
+                requested,
+                reported,
+            } => write!(
+                f,
+                "polling returned system {reported:04X}, expected {:04X}",
+                requested.get()
+            ),
+        }
+    }
+}
+
+impl core::error::Error for SystemMatchError {}
+
 /// Check that a packet holds at least `minimum` bytes and that its length
 /// byte counts the whole packet.
 ///
@@ -279,9 +457,99 @@ pub trait Selection {
     fn require_field_cycle(&mut self);
 }
 
+/// A selection that can be replaced by Polling another system on the card.
+pub trait ReselectSystem: Selection + Sized {
+    /// Consume this selection, cycle the RF field and poll the specified
+    /// system. A fresh selection requires a uniquely correlated response.
+    /// Returns `None` when there is no matching response.
+    ///
+    /// # Errors
+    ///
+    /// Returns reader and response-correlation failures. The original
+    /// selection is consumed even if the attempt fails.
+    fn reselect_system(self, system: SystemCode) -> Result<Option<Self>, Self::Error>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn polling_response_list_checks_every_packet_boundary()
+    -> Result<(), alloc::boxed::Box<dyn core::error::Error>> {
+        let first = [18, 1, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6, 7];
+        let second = [
+            20, 1, 9, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6, 7, 0x12, 0xfc,
+        ];
+        let responses = PollResponses::parse(&[first.as_slice(), &second].concat())?;
+        let [first_reply, second_reply] = responses.as_slice() else {
+            return Err("expected two replies".into());
+        };
+        assert_eq!(first_reply.idm.as_bytes(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(second_reply.idm.as_bytes(), &[9, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(second_reply.request_data, Some([0x12, 0xfc]));
+        assert_eq!(
+            PollResponses::parse(&[first, first].concat())?.candidate(0),
+            Err(CandidateError::DuplicateIdm(first_reply.idm))
+        );
+        assert!(PollResponses::parse(&[]).is_err());
+        assert!(PollResponses::parse(&[first.as_slice(), &[0]].concat()).is_err());
+        assert!(PollResponses::parse(&[first.as_slice(), &second[..19]].concat()).is_err());
+        let mut wrong_command = second;
+        wrong_command[1] = 3;
+        assert!(matches!(
+            PollResponses::parse(&[first.as_slice(), &wrong_command].concat()),
+            Err(PacketError::ResponseCode {
+                expected: 1,
+                actual: 3
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn system_poll_requires_a_unique_correlated_identity()
+    -> Result<(), alloc::boxed::Box<dyn core::error::Error>> {
+        let system = SystemCode::new(0x12fc).ok_or("system code")?;
+        assert_eq!(SystemCode::new(0x12ff), None);
+        assert_eq!(SystemCode::new(0xfffc), None);
+        assert_eq!(
+            PollRequest::new(0xffff, 2, 7)?.for_system(system).encode(),
+            [6, 0, 0x12, 0xfc, 1, 7]
+        );
+        assert_eq!(PollRequest::new(0xffff, 2, 7)?.slot_count(), 8);
+
+        let previous = Idm::new([0x01, 2, 3, 4, 5, 6, 7, 8]);
+        let matching = [18, 1, 0x21, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6, 7];
+        let mut unrelated = matching;
+        unrelated[9] ^= 1;
+        assert_eq!(
+            PollResponses::parse(&unrelated)?.system_candidate(previous, system)?,
+            None
+        );
+        assert_eq!(
+            PollResponses::parse(&[unrelated, matching].concat())?
+                .system_candidate(previous, system)?,
+            Some(1)
+        );
+        let mut duplicate = matching;
+        duplicate[2] = 0x31;
+        assert_eq!(
+            PollResponses::parse(&[duplicate, matching].concat())?
+                .system_candidate(previous, system),
+            Err(SystemMatchError::AmbiguousIdm)
+        );
+        let mut wrong_system = [&matching[..], &[0x12, 0xfd]].concat();
+        wrong_system[0] = 20;
+        assert_eq!(
+            PollResponses::parse(&wrong_system)?.system_candidate(previous, system),
+            Err(SystemMatchError::SystemCode {
+                requested: system,
+                reported: 0x12fd
+            })
+        );
+        Ok(())
+    }
 
     #[test]
     fn polling_known_answer() -> Result<(), alloc::boxed::Box<dyn core::error::Error>> {
