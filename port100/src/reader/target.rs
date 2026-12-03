@@ -275,7 +275,7 @@ impl<T: Transport> Reader<T> {
     /// Polling is answered by the reader. The registered request matches
     /// only at `rate`; other packets are offered to the host.
     ///
-    /// This profile is qualified for firmware 0111 with option 60 equal to 6.
+    /// This profile supports firmware 0111 and 0135 with option 60 equal to 6.
     /// Call [FelicaAutoTarget::finish] to clear the registration. A failed
     /// setup may leave an inactive registration on the device. Ordinary
     /// target exchanges disable its use, and this setup replaces the table.
@@ -293,7 +293,7 @@ impl<T: Transport> Reader<T> {
         reply: FelicaAutoReply<'_>,
     ) -> Result<FelicaAutoTarget<'_, T>, Error<T::Error>> {
         let (firmware, _) = self.ready()?;
-        if firmware.version != 0x0111 || firmware.option_60 != 6 {
+        if !matches!(firmware.version, 0x0111 | 0x0135) || firmware.option_60 != 6 {
             return Err(Error::AutoReplyFirmware);
         }
         let packet_len = |packet: &[u8]| {

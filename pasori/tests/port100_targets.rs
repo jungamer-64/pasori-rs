@@ -213,11 +213,18 @@ fn attribute_reply() -> Vec<u8> {
 #[test]
 fn port100_felica_distinguishes_a_registered_reply_from_a_host_command()
 -> Result<(), Box<dyn StdError>> {
+    for (firmware, command_type) in [(0x0111, 1), (0x0135, 2)] {
+        exercise_registered_reply(firmware, command_type)?;
+    }
+    Ok(())
+}
+
+fn exercise_registered_reply(firmware: u16, command_type: u8) -> Result<(), Box<dyn StdError>> {
     let parameters = felica_parameters();
     let request = attribute_read();
     let response = attribute_reply();
-    let bitmap = [0, 0, 0, 0, 0, 0, 0, 3];
-    let initialize = || initialization_with(&bitmap, 1, [6, 0], 0x0111);
+    let bitmap = [0, 0, 0, 0, 0, 0, 0, (2 << command_type) - 1];
+    let initialize = || initialization_with(&bitmap, command_type, [6, 0], firmware);
     let mut steps = initialize();
     steps.extend(configure(0x0c));
     steps.push(command(0x46, &[0; 30], &[0]));
@@ -257,7 +264,7 @@ fn port100_felica_distinguishes_a_registered_reply_from_a_host_command()
     }
     steps.extend([
         command(0x28, &[], &bitmap),
-        command(0x2a, &[1], &[0]),
+        command(0x2a, &[command_type], &[0]),
         command(0x06, &[0], &[0]),
         command(0x44, &[], &[0]),
     ]);
