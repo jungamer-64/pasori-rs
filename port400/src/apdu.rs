@@ -165,6 +165,7 @@ pub(crate) struct Objects<'a> {
     rx_bits: Option<&'a [u8; 1]>,
     rx_status: Option<&'a [u8; 2]>,
     icc_response: Option<&'a [u8]>,
+    has_icc_data: bool,
     switch: Option<&'a [u8]>,
 }
 
@@ -174,6 +175,22 @@ pub(crate) enum IccResponsePolicy {
     LastPollingReply,
 }
 
+impl IccResponsePolicy {
+    pub(crate) fn no_response(self, error: ApduError) -> bool {
+        error.icc_timeout()
+            || matches!(
+                (self, error),
+                (
+                    Self::LastPollingReply,
+                    ApduError::ObjectStatus {
+                        index: 2,
+                        status: [0x63, 0]
+                    }
+                )
+            )
+    }
+}
+
 impl<'a> Objects<'a> {
     pub(crate) fn parse(response: &'a [u8], policy: IccResponsePolicy) -> Result<Self, ApduError> {
         let mut input = response_body(response)?;
@@ -181,6 +198,7 @@ impl<'a> Objects<'a> {
         let mut rx_bits = None;
         let mut rx_status = None;
         let mut icc_response = None;
+        let mut has_icc_data = false;
         let mut switch = None;
         while !input.is_empty() {
             let (tag, value, rest) = object(input)?;
@@ -188,10 +206,13 @@ impl<'a> Objects<'a> {
                 GENERIC_STATUS => set(&mut status, tag, sized(tag, value)?)?,
                 RX_BITS => set(&mut rx_bits, tag, sized(tag, value)?)?,
                 RX_STATUS => set(&mut rx_status, tag, sized(tag, value)?)?,
-                ICC_RESPONSE => match policy {
-                    IccResponsePolicy::Unique => set(&mut icc_response, tag, value)?,
-                    IccResponsePolicy::LastPollingReply => icc_response = Some(value),
-                },
+                ICC_RESPONSE => {
+                    has_icc_data |= !value.is_empty();
+                    match policy {
+                        IccResponsePolicy::Unique => set(&mut icc_response, tag, value)?,
+                        IccResponsePolicy::LastPollingReply => icc_response = Some(value),
+                    }
+                }
                 SWITCH_RESPONSE => set(&mut switch, tag, value)?,
                 _ => {}
             }
@@ -202,6 +223,7 @@ impl<'a> Objects<'a> {
             rx_bits,
             rx_status,
             icc_response,
+            has_icc_data,
             switch,
         })
     }
@@ -226,7 +248,7 @@ impl<'a> Objects<'a> {
         Ok(*sak)
     }
 
-    pub(crate) fn received(&self) -> Result<&'a [u8], ApduError> {
+    pub(crate) fn received(&self, policy: IccResponsePolicy) -> Result<&'a [u8], ApduError> {
         if let Some(&[flags, detail]) = self.rx_status
             && flags != 0
         {
@@ -238,10 +260,10 @@ impl<'a> Objects<'a> {
             return Err(ApduError::PartialByte(bits));
         }
         let status = self.require_success();
-        if self
-            .icc_response
-            .is_some_and(|response| !response.is_empty())
-            && status.as_ref().is_err_and(|error| error.icc_timeout())
+        if self.has_icc_data
+            && status
+                .as_ref()
+                .is_err_and(|error| policy.no_response(*error))
         {
             return Err(ApduError::UnexpectedIccResponse);
         }

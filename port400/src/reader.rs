@@ -438,9 +438,11 @@ impl<T: Transport> Reader<T> {
         let command =
             apdu::exchange(packet, wait.0, &mut buffer).ok_or(Error::InputLength(packet.len()))?;
         match self.objects(command, response_policy, |objects| {
-            objects.received().map(<[u8]>::to_vec)
+            objects.received(response_policy).map(<[u8]>::to_vec)
         }) {
-            Err(Error::DeviceApdu(error)) if error.icc_timeout() => Err(Error::NoResponse),
+            Err(Error::DeviceApdu(error)) if response_policy.no_response(error) => {
+                Err(Error::NoResponse)
+            }
             Err(error) => {
                 self.invalidate_field();
                 Err(error)

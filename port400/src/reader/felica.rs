@@ -12,7 +12,8 @@ impl<T: Transport> Reader<T> {
     /// Send FeliCa Polling at 212 kbps. With request code `02`, switch to
     /// 424 kbps for subsequent exchanges if the card advertises automatic
     /// switching and 424 kbps support. The selected card uses the same wait
-    /// for later exchanges. Returns `None` when the reader reports an RF timeout.
+    /// for later exchanges. Returns `None` on ICC timeout or when the
+    /// Polling Transceive object reports `63 00` without ICC data.
     /// If the reader returns multiple ICC Response objects, the last one
     /// supplies the card reply.
     ///

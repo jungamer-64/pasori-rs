@@ -348,6 +348,7 @@ fn partial_write_and_disconnect_preserve_the_confirmed_phase() -> Result<(), Box
 fn no_card_is_distinct_from_reader_status_and_broken_tlvs() -> Result<(), Box<dyn StdError>> {
     let request = PollRequest::new(0xffff, 0, 0)?;
     let apdu = rf_apdu(WAIT_US, &POLL);
+    let no_poll_reply = [0xc0, 3, 2, 0x63, 0, 0x90, 0];
     let samples: &[(&[u8], ApduError)] = &[
         (&[0x6f, 0], ApduError::Status([0x6f, 0])),
         (
@@ -355,6 +356,13 @@ fn no_card_is_distinct_from_reader_status_and_broken_tlvs() -> Result<(), Box<dy
             ApduError::ObjectStatus {
                 index: 1,
                 status: [0x64, 0],
+            },
+        ),
+        (
+            &[0xc0, 3, 1, 0x63, 0, 0x90, 0],
+            ApduError::ObjectStatus {
+                index: 1,
+                status: [0x63, 0],
             },
         ),
         (
@@ -374,23 +382,52 @@ fn no_card_is_distinct_from_reader_status_and_broken_tlvs() -> Result<(), Box<dy
             ApduError::UnexpectedIccResponse,
         ),
         (
+            &[0xc0, 3, 2, 0x63, 0, 0x97, 1, 1, 0x97, 0, 0x90, 0],
+            ApduError::UnexpectedIccResponse,
+        ),
+        (
             &[0xc0, 3, 0, 0x90, 0, 0x97, 0x82, 1, 0, 0x90, 0],
             ApduError::InvalidTlv,
         ),
     ];
     for &(response, error) in samples {
-        let steps = initialization()
-            .into_iter()
-            .chain(felica())
-            .chain([command(&apdu, &RF_TIMEOUT), command(&apdu, response)]);
+        let steps = initialization().into_iter().chain(felica()).chain([
+            command(&apdu, &RF_TIMEOUT),
+            command(&apdu, &no_poll_reply),
+            command(&apdu, response),
+        ]);
         let mut reader = Reader::new(Script::new(steps));
         reader.initialize()?;
+        assert!(reader.poll_felica(request, response_wait()?)?.is_none());
         assert!(reader.poll_felica(request, response_wait()?)?.is_none());
         assert!(
             matches!(reader.poll_felica(request, response_wait()?), Err(Error::DeviceApdu(actual)) if actual == error)
         );
         assert!(reader.into_transport().is_exhausted());
     }
+    Ok(())
+}
+
+#[test]
+fn no_information_during_a_card_exchange_remains_an_error() -> Result<(), Box<dyn StdError>> {
+    let packet = [3, 0x81, 0xaa];
+    let steps = initialization().into_iter().chain(felica()).chain([
+        exchange(WAIT_US, &POLL, &POLLED),
+        command(&rf_apdu(WAIT_US, &packet), &[0xc0, 3, 2, 0x63, 0, 0x90, 0]),
+    ]);
+    let mut reader = Reader::new(Script::new(steps));
+    reader.initialize()?;
+    let mut card = reader
+        .poll_felica(PollRequest::new(0xffff, 0, 0)?, response_wait()?)?
+        .ok_or("missing card")?;
+    assert!(matches!(
+        card.exchange_packet(&packet),
+        Err(Error::DeviceApdu(ApduError::ObjectStatus {
+            index: 2,
+            status: [0x63, 0]
+        }))
+    ));
+    assert!(reader.into_transport().is_exhausted());
     Ok(())
 }
 
