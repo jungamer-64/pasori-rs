@@ -118,22 +118,22 @@ fn serves_type3_attribute_and_message_blocks_across_field_cycles() -> Result<(),
     steps.extend([
         exchange(&parameters, 1, &[], &[0x0c, 0, 0, 0x80, 0, 0, 0]),
         exchange(&parameters, 1, &[], &incoming(3, &[0x80, 0])),
-        exchange(
+        tg_comm_rf(
             &parameters,
             0,
+            WAIT_MS,
             &outgoing(attribute),
-            &[0x0c, 0, 0, 0, 0, 0, 0],
+            &incoming(0, &[0, 2, 0]),
         ),
-        exchange(&parameters, 0, &[], &incoming(0, &[0, 2, 0])),
-        exchange(
+        tg_comm_rf(
             &parameters,
             0,
+            WAIT_MS,
             &status_reply(7, 1, 0xa8),
-            &[0x0c, 0, 0, 0, 0, 0, 0],
+            &[0x0c, 0, 0, 0, 4, 0, 0],
         ),
-        exchange(&parameters, 0, &[], &[0x0c, 0, 0, 0, 4, 0, 0]),
         exchange(&parameters, 1, &[], &incoming(3, &[0, 1, 0])),
-        exchange(&parameters, 0, &outgoing(body), &[0x0c, 0, 0, 0, 0, 0, 0]),
+        sent(&outgoing(body)),
     ]);
     steps.extend(initialization());
     let (script, journal) = Script::new(steps);
@@ -151,14 +151,10 @@ fn serves_type3_attribute_and_message_blocks_across_field_cycles() -> Result<(),
         Ok(Type3Event::Silence)
     ));
     assert_eq!(target.serve_next(wait()?)?, Type3Event::Read);
-    assert_eq!(
-        target.serve_next(wait()?)?,
-        Type3Event::Rejected {
-            flag1: 1,
-            flag2: 0xa8
-        }
-    );
-    assert_eq!(target.serve_next(wait()?)?, Type3Event::FieldOff);
+    assert!(matches!(
+        target.serve_next(wait()?),
+        Err(Type3EmulationError::Reader(Error::TargetFieldOff))
+    ));
     assert_eq!(target.serve_next(wait()?)?, Type3Event::Read);
     target.finish()?;
     assert_eq!(journal.borrow().remaining, 0);
@@ -299,12 +295,7 @@ fn a_type3_target_configured_for_424_serves_an_initiator_at_212() -> Result<(), 
             &[],
             &felica_frame(0x0c, 3, &attribute_read()),
         ),
-        exchange(
-            &parameters,
-            0,
-            &attribute_reply(),
-            &[0x0c, 0, 0, 0, 0, 0, 0],
-        ),
+        sent(&attribute_reply()),
     ]);
     steps.extend(initialization());
     let (script, journal) = Script::new(steps);
@@ -421,7 +412,13 @@ fn a_host_activated_type3_target_advertises_424_and_follows_the_initiator()
             &[],
             &felica_frame(0x0d, 0, &attribute_read()),
         ),
-        exchange(&parameters, 0, &attribute_reply(), &sent(0x0d)),
+        tg_comm_rf(
+            &parameters,
+            0,
+            WAIT_MS,
+            &attribute_reply(),
+            &[0x0d, 0, 0, 0x80, 0, 0, 0],
+        ),
         exchange(&parameters, 0, &[], &[0x0d, 0, 0, 0, 4, 0, 0]),
     ]);
     // After the field loss the target receives at 212 kbps again.
@@ -558,7 +555,13 @@ fn received(activation: u8, packet: &[u8]) -> Step {
 }
 
 fn sent(packet: &[u8]) -> Step {
-    exchange(&felica_parameters(), 0, packet, &[0x0c, 0, 0, 0, 0, 0, 0])
+    tg_comm_rf(
+        &felica_parameters(),
+        0,
+        WAIT_MS,
+        packet,
+        &[0x0c, 0, 0, 0x80, 0, 0, 0],
+    )
 }
 
 fn two_blocks() -> Result<NonZeroU16, Box<dyn StdError>> {
@@ -744,9 +747,10 @@ fn a_failed_type3_response_reports_the_published_change() -> Result<(), Box<dyn 
             0,
             &block_request(8, 9, 1, &[0x80, 0], &[writable_attribute(0, 3, 2)]),
         ),
-        exchange(
+        tg_comm_rf(
             &felica_parameters(),
             0,
+            WAIT_MS,
             &status_reply(9, 0, 0),
             &[0x0c, 0, 0, 1, 0, 0, 0],
         ),

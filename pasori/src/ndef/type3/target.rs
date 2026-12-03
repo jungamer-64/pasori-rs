@@ -254,7 +254,10 @@ impl<'r, 'm, T: Transport> Type3Target<'r, 'm, T> {
     }
 
     /// Receive one packet and serve a Read or Write Without Encryption
-    /// request addressed to this tag's IDm.
+    /// request addressed to this tag's IDm. A reply arms the next receive
+    /// in the same reader command, so an immediate request can be buffered.
+    /// Field loss or an uncorrelated response can still leave reply delivery
+    /// uncertain. Any published NDEF change is retained in the error.
     pub fn serve_next(
         &mut self,
         wait: TargetWait,
@@ -271,7 +274,7 @@ impl<'r, 'm, T: Transport> Type3Target<'r, 'm, T> {
         let Some(reply) = self.memory.reply(command.data()) else {
             return Ok(Type3Event::Ignored);
         };
-        let sent = command.respond(reply.packet());
+        let sent = command.respond_and_wait(reply.packet(), wait);
         reply.complete(sent)
     }
 
