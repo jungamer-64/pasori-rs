@@ -434,8 +434,9 @@ impl<'r, T: Transport> IsoDepATarget<'r, T> {
 
 impl<'r, T: Transport> FelicaTarget<'r, T> {
     /// Receive a FeliCa packet including its length byte and excluding CRC.
-    /// A [`PollingResponder::Host`] target answers the Polling commands that
-    /// arrive within `wait` itself and keeps listening until the wait ends.
+    /// A [`PollingResponder::Host`] target answers Polling within `wait`.
+    /// When the response leaves the rate unchanged, it arms the next receive
+    /// in the same command to catch a request immediately after Polling.
     /// After silence or field loss, call again to continue listening.
     pub fn receive(
         &mut self,
@@ -642,15 +643,25 @@ impl<'r, T: Transport> TargetLink<'r, T> {
             .monotonic_time()
             .saturating_add(wait.duration());
         loop {
-            let Some(remaining) = deadline
-                .checked_sub(self.reader.link.monotonic_time())
-                .and_then(TargetWait::new)
-            else {
-                return Ok(TargetEvent::Silence);
+            let buffered = match &mut self.state {
+                TargetState::Activated { pending } => pending.take(),
+                _ => None,
             };
-            let data = match self.receive(remaining)? {
-                TargetEvent::Command(data) => data,
-                event => return Ok(event),
+            // A frame captured by the preceding reply belongs to that
+            // receive window even if no budget remains for new I/O.
+            let data = if let Some(data) = buffered {
+                data
+            } else {
+                let Some(remaining) = deadline
+                    .checked_sub(self.reader.link.monotonic_time())
+                    .and_then(TargetWait::new)
+                else {
+                    return Ok(TargetEvent::Silence);
+                };
+                match self.receive(remaining)? {
+                    TargetEvent::Command(data) => data,
+                    event => return Ok(event),
+                }
             };
             let Some(request) = PollRequest::parse(&data) else {
                 return Ok(TargetEvent::Command(data));
@@ -668,9 +679,22 @@ impl<'r, T: Transport> TargetLink<'r, T> {
                 pmm,
                 request_data,
             };
-            self.respond(&response.encode(), None)?;
             if request.request_code() == 2 {
+                // Announce the new rate at the old rate, then configure
+                // reception before waiting for a 424 kbps request.
+                self.respond(&response.encode(), None)?;
                 self.listen_at(BitRate::Kbps424)?;
+            } else {
+                let follow_up = deadline
+                    .checked_sub(self.reader.link.monotonic_time())
+                    .and_then(TargetWait::new);
+                match self.respond(&response.encode(), follow_up) {
+                    Ok(()) if matches!(self.state, TargetState::Activated { pending: Some(_) }) => {
+                    }
+                    Ok(()) => return Ok(TargetEvent::Silence),
+                    Err(Error::TargetFieldOff) => return Ok(TargetEvent::FieldOff),
+                    Err(error) => return Err(error),
+                }
             }
         }
     }

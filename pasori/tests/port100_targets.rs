@@ -413,11 +413,11 @@ fn a_host_activated_type3_target_advertises_424_and_follows_the_initiator()
             &[],
             &felica_frame(0x0c, 0, &[6, 0, 0x12, 0xff, 1, 0]),
         ),
-        exchange(&parameters, 0, &polling_reply(&[0x12, 0xfc]), &sent(0x0c)),
-        exchange(
+        tg_comm_rf(
             &parameters,
             0,
-            &[],
+            WAIT_MS,
+            &polling_reply(&[0x12, 0xfc]),
             &felica_frame(0x0c, 0, &[6, 0, 0xff, 0xff, 2, 0]),
         ),
         exchange(&parameters, 0, &polling_reply(&[0, 0x83]), &sent(0x0c)),
@@ -448,8 +448,13 @@ fn a_host_activated_type3_target_advertises_424_and_follows_the_initiator()
             &[],
             &felica_frame(0x0c, 0, &[6, 0, 0x12, 0xfc, 0, 0]),
         ),
-        exchange(&parameters, 0, &polling_reply(&[]), &sent(0x0c)),
-        exchange(&parameters, 0, &[], &[0x0c, 0, 0, 0x80, 0, 0, 0]),
+        tg_comm_rf(
+            &parameters,
+            0,
+            WAIT_MS,
+            &polling_reply(&[]),
+            &[0x0c, 0, 0, 0x80, 0, 0, 0],
+        ),
     ]);
     steps.extend(initialization());
     let (script, journal) = Script::new(steps);
