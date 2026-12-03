@@ -443,7 +443,9 @@ pub trait TargetCommand {
 
     /// Received command bytes, without CRC.
     fn data(&self) -> &[u8];
-    /// Answer this command once. On failure, delivery can be uncertain.
+    /// Answer this command once. A reader can arm reception for the next
+    /// command as part of the reply and buffer it for the next receive call.
+    /// On failure, delivery can be uncertain.
     fn respond(self, data: &[u8]) -> Result<(), Self::Error>;
 }
 

@@ -53,12 +53,23 @@ fn serves_type2_reads_on_port100_across_silence_and_field_loss() -> Result<(), B
     steps.extend([
         exchange(&parameters, 1, &[], &[0, 0, 0, 0, 4, 0, 0]),
         exchange(&parameters, 1, &[], &[0x0b, 0, 3, 0, 0, 0, 0, 0x30, 3]),
-        exchange(&parameters, 0, &page_three, &[0x0b, 0, 0, 0, 0, 0, 0]),
+        tg_comm_rf(
+            &parameters,
+            0,
+            WAIT_MS,
+            &page_three,
+            &[0x0b, 0, 0, 0x80, 0, 0, 0],
+        ),
         exchange(&parameters, 0, &[], &[0x0b, 0, 0, 0x80, 0, 0, 0]),
         exchange(&parameters, 0, &[], &[0x0b, 0, 0, 0, 4, 0, 0]),
         exchange(&parameters, 1, &[], &[0x0b, 0, 3, 0, 0, 0, 0, 0x30, 15]),
-        exchange(&parameters, 0, &page_fifteen, &[0x0b, 0, 0, 0, 0, 0, 0]),
-        exchange(&parameters, 0, &[], &[0x0b, 0, 0, 0, 0, 0, 0, 0x50, 0]),
+        tg_comm_rf(
+            &parameters,
+            0,
+            WAIT_MS,
+            &page_fifteen,
+            &[0x0b, 0, 0, 0, 0, 0, 0, 0x50, 0],
+        ),
     ]);
     steps.extend(initialization());
     let (script, journal) = Script::new(steps);

@@ -123,6 +123,7 @@ enum ReplyMode {
 pub struct TargetCommand<'a, 'r, T: Transport> {
     link: &'a mut TargetLink<'r, T>,
     data: Vec<u8>,
+    follow_up_wait: TargetWait,
 }
 
 #[derive(Debug)]
@@ -374,6 +375,7 @@ impl<'r, T: Transport> FelicaAutoTarget<'r, T> {
             AutoReplyEvent::Command(data) => AutoReplyEvent::Command(TargetCommand {
                 link: &mut self.0,
                 data,
+                follow_up_wait: wait,
             }),
         })
     }
@@ -440,9 +442,11 @@ impl<'r, T: Transport> FelicaTarget<'r, T> {
         wait: TargetWait,
     ) -> Result<TargetEvent<TargetCommand<'_, 'r, T>>, Error<T::Error>> {
         let link = &mut self.0;
-        Ok(link
-            .receive_felica(wait)?
-            .map(|data| TargetCommand { link, data }))
+        Ok(link.receive_felica(wait)?.map(|data| TargetCommand {
+            link,
+            data,
+            follow_up_wait: wait,
+        }))
     }
 
     /// Stop target operation and reinitialize the reader.
@@ -496,9 +500,11 @@ impl<'r, T: Transport> TargetLink<'r, T> {
         &mut self,
         wait: TargetWait,
     ) -> Result<TargetEvent<TargetCommand<'_, 'r, T>>, Error<T::Error>> {
-        Ok(self
-            .receive(wait)?
-            .map(|data| TargetCommand { link: self, data }))
+        Ok(self.receive(wait)?.map(|data| TargetCommand {
+            link: self,
+            data,
+            follow_up_wait: wait,
+        }))
     }
 
     fn exchange(
@@ -776,6 +782,7 @@ impl<T: Transport> nfca::TargetCommand for TargetCommand<'_, '_, T> {
     }
 
     fn respond(self, data: &[u8]) -> Result<(), Self::Error> {
-        self.respond(data)
+        let wait = self.follow_up_wait;
+        self.respond_and_wait(data, wait)
     }
 }
