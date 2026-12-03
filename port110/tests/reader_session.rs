@@ -214,7 +214,9 @@ fn polls_and_exchanges_packets_at_the_polling_wait() -> TestResult {
 fn an_absent_card_is_none_and_a_silent_card_is_no_response() -> TestResult {
     let (mut reader, journal) = initialized(vec![
         polling(RECEIVE_TIMEOUT, &[]),
+        command(0x06, &[0], &[0]),
         polling(0, &[]),
+        command(0x06, &[0], &[0]),
         polling(0, &polling_reply()),
         in_comm_rf(WAIT_UNITS, &read_request(), RECEIVE_TIMEOUT, &[]),
     ])?;
@@ -227,6 +229,26 @@ fn an_absent_card_is_none_and_a_silent_card_is_no_response() -> TestResult {
         card.exchange_packet(&read_request()),
         Err(Error::NoResponse)
     ));
+    assert_eq!(journal.borrow().remaining, 0);
+    Ok(())
+}
+
+#[test]
+fn an_unconfirmed_stop_after_polling_is_an_error_and_precedes_the_next_poll() -> TestResult {
+    let (mut reader, journal) = initialized(vec![
+        polling(RECEIVE_TIMEOUT, &[]),
+        command(0x06, &[0], &[0x09]),
+        command(0x06, &[0], &[0]),
+        polling(0, &polling_reply()),
+    ])?;
+    assert!(matches!(
+        reader.poll_felica(wildcard()?, card_wait()?),
+        Err(Error::CommandStatus {
+            command: 0x06,
+            status: 0x09
+        })
+    ));
+    assert!(reader.poll_felica(wildcard()?, card_wait()?)?.is_some());
     assert_eq!(journal.borrow().remaining, 0);
     Ok(())
 }

@@ -31,13 +31,16 @@ impl<T: Transport> Reader<T> {
     }
 
     /// Poll at 212 kbps and retain every response reported by the reader in
-    /// this exchange. Returns None when no card replies. The rate for future
-    /// exchanges is established when a candidate is selected.
+    /// this exchange. When no card replies, confirms RF off before returning
+    /// None. The rate for future exchanges is established when a candidate
+    /// is selected.
     ///
     /// # Errors
     ///
     /// Requires initialization. An RF failure or malformed Polling response
-    /// requires a field cycle before the next selection.
+    /// requires a field cycle before the next selection. If stopping after
+    /// an unanswered Polling fails, returns the stop error and leaves the
+    /// field state unknown or requires initialization if the link failed.
     pub fn poll_felica_candidates(
         &mut self,
         request: PollRequest,
@@ -59,12 +62,16 @@ impl<T: Transport> Reader<T> {
                 .transpose()
         });
         match responses {
-            Ok(responses) => Ok(responses.map(|responses| FelicaPoll {
+            Ok(Some(responses)) => Ok(Some(FelicaPoll {
                 reader: self,
                 request,
                 responses,
                 wait,
             })),
+            Ok(None) => {
+                self.rf_off()?;
+                Ok(None)
+            }
             Err(error) => {
                 self.require_field_cycle();
                 Err(error)
