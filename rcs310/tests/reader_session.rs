@@ -35,6 +35,16 @@ fn rcs310(release: u16, subclass: u8) -> Descriptor {
     }
 }
 
+fn rcs310_initialization() -> Vec<Step> {
+    vec![
+        command(0x58, &[], &[0x21, 0x01]),
+        command(0x62, &[1, 0x82], &[0, 0x28]),
+        command(0x62, &[&[0x29][..], &RCS310_0121].concat(), &[0]),
+        command(0x54, &[], &[0]),
+        command(0x5e, &[0x01], &[0]),
+    ]
+}
+
 /// An initialized reader and the journal of its script.
 type Session = (Reader<Script>, Rc<RefCell<Journal>>);
 
@@ -97,14 +107,7 @@ fn identifies_an_rcs600_on_the_rcs320_product_id() -> TestResult {
 
 #[test]
 fn initializes_an_rcs310_by_release_without_5a() -> TestResult {
-    let steps = vec![
-        command(0x58, &[], &[0x21, 0x01]),
-        command(0x62, &[1, 0x82], &[0, 0x28]),
-        command(0x62, &[&[0x29][..], &RCS310_0121].concat(), &[0]),
-        command(0x54, &[], &[0]),
-        command(0x5e, &[0x01], &[0]),
-    ];
-    let (transport, journal) = Script::new(rcs310(0x0121, 0), steps);
+    let (transport, journal) = Script::new(rcs310(0x0121, 0), rcs310_initialization());
     let mut reader = Reader::new(transport);
     assert_eq!(reader.initialize()?.product, Product::Rcs310);
     assert_eq!(journal.borrow().remaining, 0);
@@ -184,6 +187,76 @@ fn polls_and_exchanges_packets_at_the_polling_wait() -> TestResult {
     assert_eq!(card.poll_request(), wildcard()?);
     assert_eq!(card.exchange_packet(&read_request())?, read_reply());
     assert_eq!(journal.borrow().remaining, 0);
+    Ok(())
+}
+
+#[test]
+fn rcs310_polls_with_both_rf_profiles_and_keeps_the_selected_profile() -> TestResult {
+    let polling = [6, 0, 0x88, 0xb4, 0, 0];
+    let request = PollRequest::new(0x88b4, 0, 0)?;
+    let wait = wait().ok_or("wait")?;
+    for rate in [BitRate::Kbps212, BitRate::Kbps424] {
+        let mut steps = rcs310_initialization();
+        if rate == BitRate::Kbps424 {
+            steps.push(command(0x5e, &[0x03], &[0]));
+        }
+        steps.extend([
+            unanswered(0x5c, &polling),
+            command(0x54, &[], &[0]),
+            command(0x62, &[0x21, 0x25, 0xf0], &[0]),
+            command(0x5c, &polling, &polling_reply()),
+            command(0x5c, &read_request(), &read_reply()),
+            command(0x54, &[], &[0]),
+            command(0x62, &[0x21, 0x25, 0x11], &[0]),
+            command(0x5c, &polling, &polling_reply()),
+        ]);
+        let (transport, journal) = Script::new(rcs310(0x0121, 0), steps);
+        let mut reader = Reader::new(transport);
+        reader.initialize()?;
+        if rate == BitRate::Kbps424 {
+            reader.set_bit_rate(rate)?;
+        }
+        {
+            let mut card = reader.poll_felica(request, wait)?.ok_or("card absent")?;
+            assert_eq!(card.poll_response().idm, Idm::new(IDENTITY));
+            assert_eq!(card.exchange_packet(&read_request())?, read_reply());
+        }
+        assert!(reader.poll_felica(request, wait)?.is_some());
+        assert_eq!(journal.borrow().remaining, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn rcs310_publishes_no_selection_after_two_misses_or_a_rejected_profile() -> TestResult {
+    let wait = wait().ok_or("wait")?;
+    for status in [0, 0xff] {
+        let mut steps = rcs310_initialization();
+        steps.extend([
+            unanswered(0x5c, &WILDCARD_POLLING),
+            command(0x54, &[], &[0]),
+            command(0x62, &[0x21, 0x25, 0xf0], &[status]),
+        ]);
+        if status == 0 {
+            steps.push(unanswered(0x5c, &WILDCARD_POLLING));
+        }
+        let (transport, journal) = Script::new(rcs310(0x0121, 0), steps);
+        let mut reader = Reader::new(transport);
+        reader.initialize()?;
+        if status == 0 {
+            assert!(reader.poll_felica(wildcard()?, wait)?.is_none());
+        } else {
+            assert!(matches!(
+                reader.poll_felica(wildcard()?, wait),
+                Err(Error::RegisterStatus(0xff))
+            ));
+            assert!(matches!(
+                reader.poll_felica(wildcard()?, wait),
+                Err(Error::NotInitialized)
+            ));
+        }
+        assert_eq!(journal.borrow().remaining, 0);
+    }
     Ok(())
 }
 

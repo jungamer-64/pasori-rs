@@ -156,10 +156,32 @@ enum Field {
     CycleRequired,
 }
 
+/// Register 25 values with different card detection results on the RC-S310
+/// release 0121, firmware 2101. The setting applies to the entire selection,
+/// including exchanges after Polling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rcs310RfProfile {
+    SpeedDefault,
+    InitialValue,
+}
+
+impl Rcs310RfProfile {
+    const fn register_value(self) -> u8 {
+        match self {
+            Self::SpeedDefault => 0x11,
+            Self::InitialValue => device::RCS310_INITIAL_RF_VALUE,
+        }
+    }
+}
+
 #[derive(Debug)]
 enum State {
     NeedsInitialization,
-    Ready { product: Product, field: Field },
+    Ready {
+        product: Product,
+        field: Field,
+        rcs310_rf_profile: Option<Rcs310RfProfile>,
+    },
 }
 
 /// Exclusive reader owner. Uncertain transport failures revoke readiness.
@@ -274,6 +296,10 @@ impl<T: Transport> Reader<T> {
         self.state = State::Ready {
             product,
             field: Field::Off,
+            rcs310_rf_profile: (product == Product::Rcs310
+                && descriptor.release == 0x0121
+                && firmware == [0x21, 0x01])
+            .then_some(Rcs310RfProfile::SpeedDefault),
         };
         Ok(info)
     }
@@ -285,7 +311,12 @@ impl<T: Transport> Reader<T> {
     /// Requires an initialized RC-S310 or RC-S320. An unconfirmed speed
     /// setting requires initialization before further card exchanges.
     pub fn set_bit_rate(&mut self, rate: BitRate) -> Result<(), Error<T::Error>> {
-        let State::Ready { product, field } = self.state else {
+        let State::Ready {
+            product,
+            field,
+            rcs310_rf_profile,
+        } = self.state
+        else {
             return Err(Error::NotInitialized);
         };
         if !product.supports_bit_rate_control() {
@@ -299,6 +330,7 @@ impl<T: Transport> Reader<T> {
         self.state = State::Ready {
             product,
             field: Field::Off,
+            rcs310_rf_profile: rcs310_rf_profile.map(|_| Rcs310RfProfile::SpeedDefault),
         };
         Ok(())
     }
@@ -388,26 +420,64 @@ impl<T: Transport> Reader<T> {
         Ok(())
     }
 
+    /// Switch the field off and synchronize the response stream before
+    /// applying a different value to register 25 at the same bit rate.
+    fn apply_rcs310_rf_profile(&mut self, profile: Rcs310RfProfile) -> Result<(), Error<T::Error>> {
+        self.rf_off()?;
+        let State::Ready { product, .. } = self.state else {
+            return Err(Error::NotInitialized);
+        };
+        self.state = State::NeedsInitialization;
+        self.write_registers(&[device::RF_REGISTER, profile.register_value()])?;
+        self.state = State::Ready {
+            product,
+            field: Field::Off,
+            rcs310_rf_profile: Some(profile),
+        };
+        Ok(())
+    }
+
     /// Select one FeliCa card. The returned card exclusively borrows this
     /// reader, and its exchanges wait as long as this Polling.
     ///
-    /// Returns `None` when the reader acknowledges the Polling but sends no
-    /// reply within `wait`. Time slots are carried in the packet; how the
-    /// reader handles several answering cards is not established here.
+    /// Returns `None` when the reader acknowledges Polling but sends no
+    /// card reply within the per-attempt `wait`. On RC-S310 release 0121
+    /// (firmware 2101), an unanswered Polling at the speed command's RF
+    /// setting is followed by a field cycle and one Polling at the same
+    /// speed with the initial value of register 25. Card exchanges use the
+    /// setting that returned the Polling reply. Time slots are carried in
+    /// the packet; handling of several answering cards is undetermined.
     ///
     /// # Errors
     ///
     /// Requires initialization. An unanswered transaction or malformed polling
-    /// response requires a confirmed RF off before the next selection.
+    /// response requires a confirmed RF off before the next selection. An
+    /// unconfirmed RF profile change requires initialization.
     pub fn poll_felica(
         &mut self,
         request: PollRequest,
         wait: ResponseWait,
     ) -> Result<Option<FelicaCard<'_, T>>, Error<T::Error>> {
-        if *self.field()? == Field::CycleRequired {
+        let State::Ready {
+            field,
+            rcs310_rf_profile,
+            ..
+        } = self.state
+        else {
+            return Err(Error::NotInitialized);
+        };
+        if rcs310_rf_profile == Some(Rcs310RfProfile::InitialValue) {
+            self.apply_rcs310_rf_profile(Rcs310RfProfile::SpeedDefault)?;
+        } else if field == Field::CycleRequired {
             self.rf_off()?;
         }
-        let Some(packet) = self.exchange(&request.encode(), wait)? else {
+        let polling = request.encode();
+        let mut reply = self.exchange(&polling, wait)?;
+        if reply.is_none() && rcs310_rf_profile.is_some() {
+            self.apply_rcs310_rf_profile(Rcs310RfProfile::InitialValue)?;
+            reply = self.exchange(&polling, wait)?;
+        }
+        let Some(packet) = reply else {
             return Ok(None);
         };
         match PollResponse::parse(&packet) {
