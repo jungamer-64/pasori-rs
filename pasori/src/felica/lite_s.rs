@@ -134,7 +134,7 @@ impl<S: Selection> Card<S> {
         challenge: [u8; 16],
     ) -> Result<AuthenticatedCard<S>, Error<S::Error>> {
         let identity = *self.selection().poll_response();
-        if identity.pmm[1] != 0xf1 {
+        if identity.pmm[1] != super::LITE_S_IC_CODE {
             return Err(Error::UnsupportedCard(identity.pmm[1]));
         }
         let keys = SessionKeys::derive(card_key, challenge);

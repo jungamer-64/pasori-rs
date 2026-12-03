@@ -56,7 +56,12 @@ impl<S: Selection> Type3Tag<S> {
         let length = attribute.length();
         let mut data = Vec::with_capacity(length);
         let mut blocks = BlockRange::for_bytes(length)?;
-        let limit = usize::from(attribute.0[1]).min(MAX_READ_BLOCKS);
+        let card_limit = if self.card.selection().poll_response().pmm[1] == felica::LITE_S_IC_CODE {
+            4
+        } else {
+            MAX_READ_BLOCKS
+        };
+        let limit = usize::from(attribute.0[1]).min(card_limit);
         while !blocks.is_empty() {
             let batch: Vec<_> = blocks.take(limit).map(BlockAddress::first).collect();
             let result = self.card.read_without_encryption(&[READ_SERVICE], &batch);
@@ -84,7 +89,14 @@ impl<S: Selection> Type3Tag<S> {
     ) -> Result<(), WriteError<felica::Error<S::Error>>> {
         let attribute = self.attribute().map_err(WriteError::Preparation)?;
         let capacity = attribute.capacity();
-        let limit = usize::from(attribute.0[2]).min(MAX_WRITE_BLOCKS);
+        // Lite-S accepts only one ordinary data block per write. Its two-block
+        // form requires the second block to be the authentication MAC.
+        let card_limit = if self.card.selection().poll_response().pmm[1] == felica::LITE_S_IC_CODE {
+            1
+        } else {
+            MAX_WRITE_BLOCKS
+        };
+        let limit = usize::from(attribute.0[2]).min(card_limit);
         if attribute.0[10] != 1 || limit == 0 {
             return Err(WriteError::Preparation(Error::WriteAccess));
         }

@@ -28,6 +28,9 @@ pub const MAX_READ_BLOCKS: usize = 12;
 /// Maximum write blocks that fit a single-service packet with short addresses.
 pub const MAX_WRITE_BLOCKS: usize = 13;
 
+/// FeliCa Lite-S IC code reported in the second byte of PMm.
+pub(crate) const LITE_S_IC_CODE: u8 = 0xf1;
+
 /// Card packet validation or a card-reported nonzero status.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CardError {

@@ -23,14 +23,59 @@ fn reader(extra: Vec<Step>) -> Result<Reader<Script>, Box<dyn Error>> {
 }
 
 fn read(block: u8, data: [u8; 16]) -> Step {
-    let mut request = vec![16, 6];
+    read_blocks(block, &[data])
+}
+
+fn read_blocks(first: u8, data: &[[u8; 16]]) -> Step {
+    let count = u8::try_from(data.len()).unwrap_or_default();
+    let mut request = vec![14 + 2 * count, 6];
     request.extend(IDENTITY);
-    request.extend([1, 0x0b, 0, 1, 0x80, block]);
-    let mut reply = vec![29, 7];
+    request.extend([1, 0x0b, 0, count]);
+    for block in first..first + count {
+        request.extend([0x80, block]);
+    }
+    let mut reply = vec![13 + 16 * count, 7];
     reply.extend(IDENTITY);
-    reply.extend([0, 0, 1]);
-    reply.extend(data);
+    reply.extend([0, 0, count]);
+    reply.extend(data.iter().flatten());
     command(0x5c, &request, &reply)
+}
+
+#[test]
+fn lite_s_type_three_limits_batches_to_ordinary_block_operations() -> Result<(), Box<dyn Error>> {
+    let mut polled = polling_reply();
+    polled[11] = 0xf1;
+    let attribute = [0x10, 5, 3, 0, 13, 0, 0, 0, 0, 0, 1, 0, 0, 65, 0, 103];
+    let write = |block, data: [u8; 16]| {
+        let mut request = vec![32, 8];
+        request.extend(IDENTITY);
+        request.extend([1, 9, 0, 1, 0x80, block]);
+        request.extend(data);
+        let mut reply = vec![12, 9];
+        reply.extend(IDENTITY);
+        reply.extend([0, 0]);
+        command(0x5c, &request, &reply)
+    };
+    let updating = [0x10, 5, 3, 0, 13, 0, 0, 0, 0, 0x0f, 1, 0, 0, 65, 0, 118];
+    let published = [0x10, 5, 3, 0, 13, 0, 0, 0, 0, 0, 1, 0, 0, 17, 0, 55];
+    let mut reader = reader(vec![
+        command(0x5c, &[6, 0, 0x12, 0xfc, 0, 0], &polled),
+        read(0, attribute),
+        read_blocks(1, &[[0x32; 16]; 4]),
+        read(5, [0x32; 16]),
+        read(0, attribute),
+        write(0, updating),
+        write(1, [0x37; 16]),
+        write(2, [0x37, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        write(0, published),
+    ])?;
+    let card = reader
+        .poll_felica(TYPE3_POLLING, wait().ok_or("wait")?)?
+        .ok_or("Type 3 tag absent")?;
+    let mut tag = Type3Tag::new(Card::new(card)).map_err(|_| "Type 3 polling rejected")?;
+    assert_eq!(tag.read_ndef()?, [0x32; 65]);
+    tag.write_ndef(&[0x37; 17])?;
+    Ok(())
 }
 
 #[test]
