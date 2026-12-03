@@ -26,6 +26,25 @@ pub enum DepRate {
     Kbps424,
 }
 
+impl DepRate {
+    const fn selector(self) -> u8 {
+        match self {
+            Self::Kbps106 => 0,
+            Self::Kbps212 => 1,
+            Self::Kbps424 => 2,
+        }
+    }
+}
+
+/// Data-exchange rates requested in the initiator's directions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DepRates {
+    /// Initiator-to-target rate.
+    pub transmit: DepRate,
+    /// Target-to-initiator rate.
+    pub receive: DepRate,
+}
+
 /// Which participant generates the RF field during NFC-DEP.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DepMode {
@@ -308,9 +327,32 @@ pub struct PreparedDepInitiator<'a, T: Transport> {
 impl<'a, T: Transport> PreparedDepInitiator<'a, T> {
     /// Send the activation command once and consume the preparation authority.
     pub fn activate(self) -> Result<DepLink<'a, T>, DepError<T::Error>> {
+        self.activate_link(None)
+    }
+
+    /// Activate the peer at the prepared rate, then request PSL before the
+    /// first data exchange. Both rates are from the initiator's perspective.
+    ///
+    /// A session is returned only after the reader confirms both commands.
+    /// On an error the peer may already be active or have changed rates.
+    /// Recover RF-off before a fresh activation.
+    pub fn activate_with_psl(self, rates: DepRates) -> Result<DepLink<'a, T>, DepError<T::Error>> {
+        self.activate_link(Some(rates))
+    }
+
+    fn activate_link(self, rates: Option<DepRates>) -> Result<DepLink<'a, T>, DepError<T::Error>> {
         let timing = ResponseTimeout::for_request(self.timeout);
         let response = self.reader.command(0x56, &self.args, timing.host_wait())?;
         let (target, peer) = parse_peer(&response, self.node_address.is_some())?;
+        if let Some(rates) = rates {
+            let args = [target, rates.transmit.selector(), rates.receive.selector()];
+            let response = self.reader.command(0x4e, &args, timing.host_wait())?;
+            match response.as_slice() {
+                [0] => {}
+                [status] => return Err(DepError::Status(*status)),
+                _ => return Err(DepError::Layout),
+            }
+        }
         Ok(DepLink {
             reader: self.reader,
             peer,
@@ -796,11 +838,7 @@ fn initiator_arguments<E>(activation: DepActivation<'_>) -> Result<Vec<u8>, DepE
     if activation.general_bytes.len() > 48 {
         return Err(DepError::GeneralBytes(activation.general_bytes.len()));
     }
-    let rate = match activation.rate {
-        DepRate::Kbps106 => 0,
-        DepRate::Kbps212 => 1,
-        DepRate::Kbps424 => 2,
-    };
+    let rate = activation.rate.selector();
     let passive_f = activation.mode == DepMode::Passive && rate != 0;
     if passive_f && activation.nfcid3.is_some() {
         return Err(DepError::Activation);

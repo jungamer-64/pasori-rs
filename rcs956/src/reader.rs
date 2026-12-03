@@ -8,7 +8,7 @@ mod type_a_target;
 
 pub use dep::{
     DepActivation, DepError, DepFinalResponse, DepInitiator, DepLink, DepMessage, DepMode, DepPeer,
-    DepRate, DepRequest, DepTransferCause, MAX_DEP_MESSAGE_BYTES, PassiveDepTarget,
+    DepRate, DepRates, DepRequest, DepTransferCause, MAX_DEP_MESSAGE_BYTES, PassiveDepTarget,
     PreparedDepInitiator,
 };
 pub use felica_link::{FelicaActivation, FelicaLink, FelicaListen, FelicaRole};

@@ -10,8 +10,9 @@ use rcs956::{
     nfcb::{PollOptions, RfProfile},
     reader::{
         ApduCause, ApduError, ConfigurationError, DepActivation, DepError, DepMode, DepRate,
-        DepTransferCause, Error as ReaderError, FelicaListen, FelicaRole, MAX_DEP_MESSAGE_BYTES,
-        Reader, RfOffVerificationError, RfTimeout, TargetExchangeError, TypeBSelection,
+        DepRates, DepTransferCause, Error as ReaderError, FelicaListen, FelicaRole,
+        MAX_DEP_MESSAGE_BYTES, Reader, RfOffVerificationError, RfTimeout, TargetExchangeError,
+        TypeBSelection,
     },
     transport::{Failure, Progress, TransactionError},
 };
@@ -2458,6 +2459,61 @@ fn typed_dep_target_abandoned_request_and_failed_finish_leave_no_reuse_authority
                 2
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn initiator_requests_asymmetric_psl_before_publishing_the_link() -> Result<(), Box<dyn Error>> {
+    let configuration = ab_config_image();
+    let activation = DepActivation {
+        mode: DepMode::Active,
+        rate: DepRate::Kbps106,
+        nfcid3: None,
+        general_bytes: &[],
+        node_address: None,
+    };
+    let rates = DepRates {
+        transmit: DepRate::Kbps424,
+        receive: DepRate::Kbps212,
+    };
+    for status in [0, 0x27] {
+        let mut steps = initialization(&configuration);
+        steps.extend([
+            command(0x12, &[0x1c], &[]),
+            command(0x32, &[2, 0x0b, 0x0b, 0x0b], &[]),
+            command(0x32, &[5, 0, 0, 0], &[]),
+            command(
+                0x56,
+                &[1, 0, 0],
+                &[0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 0, 0, 8, 0],
+            ),
+            command(0x4e, &[1, 2, 1], &[status]),
+        ]);
+        if status == 0 {
+            steps.extend([
+                command(0x40, &[1, 0x55], &[0, 0x66]),
+                command(0x52, &[1, 1], &[1, 0]),
+            ]);
+            steps.extend(initialization(&configuration));
+        } else {
+            steps.extend(checked_stop_steps(&[0; 5]));
+        }
+        let (script, journal) = Script::new(steps);
+        let mut reader = Reader::new(script);
+        let link = reader
+            .prepare_dep(activation, timeout()?)?
+            .activate_with_psl(rates);
+        if status == 0 {
+            let mut link = link?;
+            assert_eq!(link.exchange(&[0x55])?.payload, [0x66]);
+            link.release()?;
+            link.finish()?;
+        } else {
+            assert!(matches!(link, Err(DepError::Status(0x27))));
+            reader.recover_rf_off_checked()?;
+        }
+        assert_eq!(journal.borrow().remaining, 0);
     }
     Ok(())
 }
