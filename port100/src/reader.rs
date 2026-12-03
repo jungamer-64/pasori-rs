@@ -19,8 +19,8 @@ pub use dep_profile::{DepError, MAX_DEP_PAYLOAD_BYTES};
 pub use felica::{FelicaCard, FelicaPoll};
 pub use iso_dep::{Activation, IsoDepBlocks, IsoDepCard, READER_FRAME_SIZE};
 pub use target::{
-    DepTargetEvent, FelicaTarget, IsoDepATarget, PassiveDepTarget, PollingResponder, TargetCommand,
-    TargetWait, TypeATarget,
+    AutoReplyEvent, DepTargetEvent, FelicaAutoReply, FelicaAutoTarget, FelicaTarget, IsoDepATarget,
+    PassiveDepTarget, PollingResponder, TargetCommand, TargetWait, TypeATarget,
 };
 pub use type_a::{TypeACard, TypeASelection};
 
@@ -54,6 +54,8 @@ pub enum Error<E> {
     Transaction(TransactionError<E>),
     /// Reader initialization is required before the requested operation.
     NotInitialized,
+    /// The reader firmware is outside the registered FeliCa response profile.
+    AutoReplyFirmware,
     /// A command response did not have the required layout.
     Response(&'static str),
     /// A command returned a nonzero status byte.
@@ -112,6 +114,9 @@ impl<E: fmt::Debug> fmt::Display for Error<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Transaction(error) => write!(f, "reader transaction failed: {error}"),
+            Self::AutoReplyFirmware => {
+                f.write_str("unsupported firmware for registered FeliCa replies")
+            }
             Self::NotInitialized => f.write_str("reader requires initialization"),
             Self::Response(reason) => write!(f, "malformed reader response: {reason}"),
             Self::CommandStatus { command, status } => {

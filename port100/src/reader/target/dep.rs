@@ -88,7 +88,9 @@ impl<T: Transport> PassiveDepTarget<'_, T> {
             return Err(DepError::SessionUnavailable);
         }
         self.phase = Phase::Revoked;
-        let reply = self.link.exchange(true, wait.0, &[])?;
+        let reply = self
+            .link
+            .exchange(true, wait.0, &[], super::ReplyMode::Host)?;
         let atr = self.checked(reply, true)?;
         let [17, 0xd4, 0, attributes @ ..] = atr.as_slice() else {
             return Err(DepError::UnexpectedFrame);
@@ -103,7 +105,9 @@ impl<T: Transport> PassiveDepTarget<'_, T> {
         response[..3].copy_from_slice(&[18, 0xd5, 1]);
         response[3..13].copy_from_slice(&self.identity);
         response[13..].copy_from_slice(&[0, 0, 0, 8, LOCAL_PP]);
-        let reply = self.link.exchange(false, wait.0, &response)?;
+        let reply = self
+            .link
+            .exchange(false, wait.0, &response, super::ReplyMode::Host)?;
         self.phase = Phase::Pending(self.checked(reply, false)?);
         Ok(())
     }
@@ -142,7 +146,9 @@ impl<T: Transport> PassiveDepTarget<'_, T> {
         };
         let frame = encode_information(Framing::NfcF, Direction::Response, pni, payload)?;
         self.phase = Phase::Revoked;
-        let reply = self.link.exchange(false, wait.0, &frame)?;
+        let reply = self
+            .link
+            .exchange(false, wait.0, &frame, super::ReplyMode::Host)?;
         let pending = self.checked(reply, false)?;
         self.next_pni = (pni + 1) & 3;
         self.phase = Phase::Pending(pending);
@@ -157,7 +163,9 @@ impl<T: Transport> PassiveDepTarget<'_, T> {
         }
         self.phase = Phase::Revoked;
         let response = Framing::NfcF.release(Direction::Response);
-        let reply = self.link.exchange(false, 0, &response)?;
+        let reply = self
+            .link
+            .exchange(false, 0, &response, super::ReplyMode::Host)?;
         if !self.checked(reply, false)?.is_empty() {
             return Err(DepError::UnexpectedFrame);
         }

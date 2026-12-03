@@ -8,7 +8,9 @@ use pasori::{
         Type3NdefMemory, Type3NdefMemoryError, Type3Target, Type4EmulationError, Type4Event,
         Type4NdefChange, Type4NdefFile, Type4Target,
     },
-    port100::reader::{BitRate, Error, PollingResponder, Reader, TargetWait},
+    port100::reader::{
+        AutoReplyEvent, BitRate, Error, FelicaAutoReply, PollingResponder, Reader, TargetWait,
+    },
     type2::{Type2EmulationError, Type2Event, Type2Target},
 };
 use reader_script::port100::{
@@ -199,6 +201,90 @@ fn attribute_reply() -> Vec<u8> {
     packet.extend([0, 0, 1]);
     packet.extend([0x10, 12, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0x20]);
     packet
+}
+
+#[test]
+fn port100_felica_distinguishes_a_registered_reply_from_a_host_command()
+-> Result<(), Box<dyn StdError>> {
+    let parameters = felica_parameters();
+    let request = attribute_read();
+    let response = attribute_reply();
+    let bitmap = [0, 0, 0, 0, 0, 0, 0, 3];
+    let initialize = || initialization_with(&bitmap, 1, [6, 0], 0x0111);
+    let mut steps = initialize();
+    steps.extend(configure(0x0c));
+    steps.push(command(0x46, &[0; 30], &[0]));
+    let registration = [
+        &[0x0c, 8, 1, 0xe8, 3, 0],
+        parameters.as_slice(),
+        &[0, 0, 0xf4, 1, 16, 29],
+        request.as_slice(),
+        response.as_slice(),
+    ]
+    .concat();
+    steps.push(command(0x44, &registration, &[0]));
+
+    let mut unmatched = request.clone();
+    unmatched[15] = 1;
+    for (mdaa, result) in [
+        (1, vec![0x0c, 1, 3, 0, 0, 0, 0, 0]),
+        (0, felica_frame(0x0c, 0, &unmatched)),
+        (0, vec![0x0c, 1, 0, 0, 0, 0, 0, 1]),
+    ] {
+        let [lo, hi] = WAIT_MS.to_le_bytes();
+        let arm = [
+            &[0, 0, 0xff, 0xff, mdaa],
+            parameters.as_slice(),
+            &[0, 1, lo, hi],
+        ]
+        .concat();
+        steps.push(command(0x48, &arm, &result));
+        if mdaa == 0 && result[1] == 0 {
+            steps.push(exchange(
+                &parameters,
+                0,
+                &response,
+                &[0x0c, 0, 0, 0, 0, 0, 0],
+            ));
+        }
+    }
+    steps.extend([
+        command(0x28, &[], &bitmap),
+        command(0x2a, &[1], &[0]),
+        command(0x06, &[0], &[0]),
+        command(0x44, &[], &[0]),
+    ]);
+    steps.extend(initialize());
+    let (script, journal) = Script::new(steps);
+    let mut reader = Reader::new(script);
+    reader.initialize()?;
+    let mut target = reader.listen_felica_auto_reply(
+        BitRate::Kbps212,
+        Idm::new(IDENTITY),
+        PMM,
+        0x12fc,
+        FelicaAutoReply {
+            request: &request,
+            response: &response,
+        },
+    )?;
+    assert!(matches!(
+        target.receive(wait()?)?,
+        AutoReplyEvent::Responded
+    ));
+    let AutoReplyEvent::Command(command) = target.receive(wait()?)? else {
+        return Err("expected unmatched packet".into());
+    };
+    assert_eq!(command.data(), unmatched);
+    command.respond(&response)?;
+    assert!(matches!(target.receive(wait()?), Err(Error::Response(_))));
+    assert!(matches!(
+        target.receive(wait()?),
+        Err(Error::NotInitialized)
+    ));
+    target.finish()?;
+    assert_eq!(journal.borrow().remaining, 0);
+    Ok(())
 }
 
 #[test]

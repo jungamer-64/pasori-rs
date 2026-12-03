@@ -9,6 +9,8 @@ mod dep;
 pub use dep::{DepTargetEvent, PassiveDepTarget};
 
 const EXCHANGE: u8 = 0x48;
+const AUTO_REPLY: u8 = 0x44;
+const AUTO_REPLY_MAX_PACKET: u8 = 0x30;
 const RECEIVE_TIMEOUT: u32 = 0x80;
 const FIELD_OFF: u32 = 0x400;
 const HEADER_BYTES: usize = 33;
@@ -81,6 +83,40 @@ pub enum PollingResponder {
 /// selects; the host receives the other packets.
 #[derive(Debug)]
 pub struct FelicaTarget<'r, T: Transport>(TargetLink<'r, T>);
+
+/// Passive FeliCa target with one exact request and response pair registered
+/// in the reader. Matching packets receive the fixed response in firmware.
+#[derive(Debug)]
+pub struct FelicaAutoTarget<'r, T: Transport>(TargetLink<'r, T>);
+
+/// Exact FeliCa request and response, including their packet length bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct FelicaAutoReply<'a> {
+    /// Packet that must match byte for byte at the configured rate.
+    pub request: &'a [u8],
+    /// Fixed response to the matching packet.
+    pub response: &'a [u8],
+}
+
+/// Result of waiting for a registered FeliCa response or a host command.
+#[derive(Debug)]
+pub enum AutoReplyEvent<C> {
+    /// Firmware reported that the matching rule answered and ended the wait.
+    /// The initiator must independently verify receipt.
+    Responded,
+    /// An unmatched packet that can still be answered by the host.
+    Command(C),
+    /// No packet arrived within the receive window.
+    Silence,
+    /// The initiator's RF field went away.
+    FieldOff,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReplyMode {
+    Host,
+    Registered,
+}
 
 /// Initiator command and one opportunity to reply. Dropping it sends nothing.
 #[derive(Debug)]
@@ -234,6 +270,56 @@ impl<T: Transport> Reader<T> {
         self.prepare_target(radio, parameters).map(FelicaTarget)
     }
 
+    /// Register one firmware-managed response for a passive FeliCa target.
+    /// Polling is answered by the reader. The registered request matches
+    /// only at `rate`; other packets are offered to the host.
+    ///
+    /// This profile is qualified for firmware 0111 with option 60 equal to 6.
+    /// Call [FelicaAutoTarget::finish] to clear the registration. A failed
+    /// setup may leave an inactive registration on the device. Ordinary
+    /// target exchanges disable its use, and this setup replaces the table.
+    ///
+    /// # Errors
+    ///
+    /// Requires an initialized reader, complete FeliCa packets of at most
+    /// 48 bytes, and successful reader responses to setup commands.
+    pub fn listen_felica_auto_reply(
+        &mut self,
+        rate: BitRate,
+        idm: Idm,
+        pmm: [u8; 8],
+        system: u16,
+        reply: FelicaAutoReply<'_>,
+    ) -> Result<FelicaAutoTarget<'_, T>, Error<T::Error>> {
+        let (firmware, _) = self.ready()?;
+        if firmware.version != 0x0111 || firmware.option_60 != 6 {
+            return Err(Error::AutoReplyFirmware);
+        }
+        let packet_len = |packet: &[u8]| {
+            validate_length(packet, 2).map_err(Error::FelicaRequest)?;
+            u8::try_from(packet.len())
+                .ok()
+                .filter(|len| *len <= AUTO_REPLY_MAX_PACKET)
+                .ok_or(Error::InputLength {
+                    maximum: usize::from(AUTO_REPLY_MAX_PACKET),
+                    actual: packet.len(),
+                })
+        };
+        let lengths = [packet_len(reply.request)?, packet_len(reply.response)?];
+        let FelicaTarget(link) =
+            self.listen_felica(PollingResponder::Reader(rate), idm, pmm, system)?;
+        link.reader.status_command(0x46, &[0; 30])?;
+        let mut header = [0; 36];
+        // End reception after the exact match. The next receive is a new 48.
+        header[..5].copy_from_slice(&[felica_code(rate), 8, 1, 0xe8, 0x03]);
+        header[6..30].copy_from_slice(&link.activation);
+        header[32..34].copy_from_slice(&500u16.to_le_bytes());
+        header[34..].copy_from_slice(&lengths);
+        let args = [header.as_slice(), reply.request, reply.response].concat();
+        link.reader.status_command(AUTO_REPLY, &args)?;
+        Ok(FelicaAutoTarget(link))
+    }
+
     fn prepare_type_a(
         &mut self,
         [a, b, c]: [u8; 3],
@@ -270,6 +356,35 @@ impl<T: Transport> Reader<T> {
     fn configure_target(&mut self, code: u8) -> Result<(), Error<T::Error>> {
         self.status_command(0x40, &[8, code])?;
         self.status_command(0x42, &TARGET_PROTOCOL)
+    }
+}
+
+impl<'r, T: Transport> FelicaAutoTarget<'r, T> {
+    /// Arm the registered reply and wait for one event. A malformed firmware
+    /// notification revokes the session without issuing another RF command.
+    pub fn receive(
+        &mut self,
+        wait: TargetWait,
+    ) -> Result<AutoReplyEvent<TargetCommand<'_, 'r, T>>, Error<T::Error>> {
+        let event = self.0.receive_event(wait, ReplyMode::Registered)?;
+        Ok(match event {
+            AutoReplyEvent::Responded => AutoReplyEvent::Responded,
+            AutoReplyEvent::Silence => AutoReplyEvent::Silence,
+            AutoReplyEvent::FieldOff => AutoReplyEvent::FieldOff,
+            AutoReplyEvent::Command(data) => AutoReplyEvent::Command(TargetCommand {
+                link: &mut self.0,
+                data,
+            }),
+        })
+    }
+
+    /// Resynchronize, confirm RF-off, clear the registered table, and
+    /// reinitialize the reader. A failure requires explicit reader recovery.
+    pub fn finish(self) -> Result<(), Error<T::Error>> {
+        let reader = self.0.reader;
+        reader.recover_rf_off()?;
+        reader.status_command(AUTO_REPLY, &[])?;
+        reader.initialize().map(|_| ())
     }
 }
 
@@ -391,6 +506,7 @@ impl<'r, T: Transport> TargetLink<'r, T> {
         activate: bool,
         receive_ms: u16,
         response: &[u8],
+        reply_mode: ReplyMode,
     ) -> Result<TargetReply, Error<T::Error>> {
         let mut header = [0; HEADER_BYTES];
         // No transmit guard; the host may answer after the chip's finite
@@ -398,6 +514,7 @@ impl<'r, T: Transport> TargetLink<'r, T> {
         header[2..4].fill(0xff);
         header[4] = u8::from(activate);
         header[5..29].copy_from_slice(&self.activation);
+        header[30] = u8::from(reply_mode == ReplyMode::Registered);
         header[31..33].copy_from_slice(&receive_ms.to_le_bytes());
         let mut args = Vec::with_capacity(header.len() + response.len());
         args.extend_from_slice(&header);
@@ -411,6 +528,9 @@ impl<'r, T: Transport> TargetLink<'r, T> {
         let (prefix, data) = reply
             .split_at_checked(status_at + 4)
             .ok_or(Error::Response("TgCommRF header length"))?;
+        if reply_mode == ReplyMode::Host && prefix[1] != 0 {
+            return Err(Error::Response("unexpected registered reply"));
+        }
         let status = u32::from_le_bytes([
             prefix[status_at],
             prefix[status_at + 1],
@@ -419,6 +539,7 @@ impl<'r, T: Transport> TargetLink<'r, T> {
         ]);
         Ok(TargetReply {
             rate: prefix[0],
+            auto_response: prefix[1],
             activated: self.has_activation_status.then(|| prefix[2] & 3 == 3),
             status,
             data: data.to_vec(),
@@ -426,10 +547,23 @@ impl<'r, T: Transport> TargetLink<'r, T> {
     }
 
     fn receive(&mut self, wait: TargetWait) -> Result<TargetEvent<Vec<u8>>, Error<T::Error>> {
+        match self.receive_event(wait, ReplyMode::Host)? {
+            AutoReplyEvent::Command(data) => Ok(TargetEvent::Command(data)),
+            AutoReplyEvent::Silence => Ok(TargetEvent::Silence),
+            AutoReplyEvent::FieldOff => Ok(TargetEvent::FieldOff),
+            AutoReplyEvent::Responded => Err(Error::Response("unexpected registered reply")),
+        }
+    }
+
+    fn receive_event(
+        &mut self,
+        wait: TargetWait,
+        reply_mode: ReplyMode,
+    ) -> Result<AutoReplyEvent<Vec<u8>>, Error<T::Error>> {
         if let TargetState::Activated { pending } = &mut self.state
             && let Some(data) = pending.take()
         {
-            return Ok(TargetEvent::Command(data));
+            return Ok(AutoReplyEvent::Command(data));
         }
         let prior = mem::replace(&mut self.state, TargetState::Revoked);
         let activate = match prior {
@@ -439,29 +573,40 @@ impl<'r, T: Transport> TargetLink<'r, T> {
         };
         let TargetReply {
             rate,
+            auto_response,
             activated,
             status,
             data,
-        } = self.exchange(activate, wait.0, &[])?;
-        match status {
-            RECEIVE_TIMEOUT if data.is_empty() => {
+        } = self.exchange(activate, wait.0, &[], reply_mode)?;
+        match (status, auto_response) {
+            (RECEIVE_TIMEOUT, 0) if data.is_empty() => {
                 self.state = prior;
-                Ok(TargetEvent::Silence)
+                Ok(AutoReplyEvent::Silence)
             }
-            FIELD_OFF if data.is_empty() => {
+            (FIELD_OFF, 0) if data.is_empty() => {
                 self.state = TargetState::WaitingForActivation;
-                Ok(TargetEvent::FieldOff)
+                Ok(AutoReplyEvent::FieldOff)
             }
-            0 if self.radio.admits(rate)
-                && (!activate || activated != Some(false))
-                && !data.is_empty() =>
+            (0, 1)
+                if reply_mode == ReplyMode::Registered
+                    && rate == self.radio.code()
+                    && (!activate || activated != Some(false))
+                    && data == [0] =>
+            {
+                self.state = TargetState::Activated { pending: None };
+                Ok(AutoReplyEvent::Responded)
+            }
+            (0, 0)
+                if self.radio.admits(rate)
+                    && (!activate || activated != Some(false))
+                    && !data.is_empty() =>
             {
                 self.validate_data(&data)?;
                 self.state = TargetState::Activated { pending: None };
-                Ok(TargetEvent::Command(data))
+                Ok(AutoReplyEvent::Command(data))
             }
-            0 => Err(Error::Response("TgCommRF receive format")),
-            status => Err(Error::RfStatus(status)),
+            (0, _) => Err(Error::Response("TgCommRF receive format")),
+            (status, _) => Err(Error::RfStatus(status)),
         }
     }
 
@@ -549,7 +694,12 @@ impl<'r, T: Transport> TargetLink<'r, T> {
         wait: Option<TargetWait>,
     ) -> Result<(), Error<T::Error>> {
         self.state = TargetState::Revoked;
-        let reply = self.exchange(false, wait.map_or(0, |wait| wait.0), response)?;
+        let reply = self.exchange(
+            false,
+            wait.map_or(0, |wait| wait.0),
+            response,
+            ReplyMode::Host,
+        )?;
         let pending = match (wait, reply.status) {
             (None, 0) | (Some(_), RECEIVE_TIMEOUT) if reply.data.is_empty() => None,
             (Some(_), 0) if self.radio.admits(reply.rate) && !reply.data.is_empty() => {
@@ -574,6 +724,7 @@ impl<'r, T: Transport> TargetLink<'r, T> {
 
 struct TargetReply {
     rate: u8,
+    auto_response: u8,
     activated: Option<bool>,
     status: u32,
     data: Vec<u8>,
