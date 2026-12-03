@@ -7,6 +7,7 @@ mod type1;
 mod type2;
 mod type3;
 mod type4;
+mod type5;
 
 pub use message::{Message, MessageError, MessageErrorKind, Record, RecordType};
 pub use type1::{Type1Error, Type1WriteError};
@@ -18,6 +19,8 @@ pub use type4::{
     MAX_TYPE4_EMULATED_NDEF_BYTES, Type4EmulationError, Type4Event, Type4NdefChange, Type4NdefFile,
     Type4NdefFileError, Type4Target, read_type4, write_type4,
 };
+
+pub use type5::read_type5;
 
 use core::fmt;
 

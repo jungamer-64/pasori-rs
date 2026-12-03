@@ -7,7 +7,8 @@ use pasori::{
     port400::reader::{Activation, Reader, ResponseWait},
 };
 use reader_script::port400::{
-    Script, Step, WAIT_US, exchange, felica, finish, initialization, type_a, type_b,
+    OK, RF_OFF, Script, Step, WAIT_US, command, exchange, felica, finish, initialization, type_a,
+    type_b,
 };
 use std::{error::Error, time::Duration};
 
@@ -122,6 +123,92 @@ fn reads_type_four_over_port400_nfc_b() -> Result<(), Box<dyn Error>> {
         let mut card = IsoDepCard::new(selection, None)?;
         assert_eq!(card.maximum_apdu_bytes(), 256);
         assert_eq!(ndef::read_type4(&mut card)?, [0xd0, 0, 0]);
+    }
+    reader.finish()?;
+    assert!(reader.into_transport().is_exhausted());
+    Ok(())
+}
+
+fn type_five_reader(
+    blocks: impl IntoIterator<Item = (u8, [u8; 4])>,
+) -> Result<Reader<Script>, Box<dyn Error>> {
+    reader(
+        [
+            command(&[0xff, 0x50, 0, 2, 4, 0x8f, 2, 2, 2, 0], &OK),
+            command(&RF_OFF, &OK),
+            command(&[0xff, 0x50, 0, 2, 4, 0x8f, 2, 2, 3, 0], &OK),
+            command(
+                &[0xff, 0xca, 0, 0, 0],
+                &[0xe0, 2, 8, 1, 2, 3, 4, 5, 0x90, 0],
+            ),
+        ]
+        .into_iter()
+        .chain(blocks.into_iter().map(|(block, [a, b, c, d])| {
+            command(&[0xff, 0xb0, block, 0, 4], &[a, b, c, d, 0x90, 0])
+        })),
+    )
+}
+
+#[test]
+fn reads_type_five_after_null_and_proprietary_tlvs() -> Result<(), Box<dyn Error>> {
+    let mut reader = type_five_reader([
+        (0, [0xe1, 0x43, 8, 0]),
+        (1, [0, 0xfd, 1, 0xfe]),
+        (2, [3, 3, 0xd0, 0]),
+        (3, [0, 0xfe, 0, 0]),
+    ])?;
+    {
+        let mut card = reader.poll_type_v()?.ok_or("Type V tag absent")?;
+        assert_eq!(ndef::read_type5(&mut card)?, Some(vec![0xd0, 0, 0]));
+    }
+    reader.finish()?;
+    assert!(reader.into_transport().is_exhausted());
+    Ok(())
+}
+
+#[test]
+fn reads_extended_type_five_length_inside_a_large_tag() -> Result<(), Box<dyn Error>> {
+    let message: Vec<_> = (0..=u8::MAX).collect();
+    let blocks = [
+        (0, [0xe2, 0x40, 0, 0]),
+        (1, [0, 0, 3, 0xff]),
+        (2, [3, 0xff, 1, 0]),
+    ];
+    let data = (3..67).zip(message.as_chunks::<4>().0.iter().copied());
+    let mut reader = type_five_reader(blocks.into_iter().chain(data))?;
+    {
+        let mut card = reader.poll_type_v()?.ok_or("Type V tag absent")?;
+        assert_eq!(ndef::read_type5(&mut card)?, Some(message));
+    }
+    reader.finish()?;
+    assert!(reader.into_transport().is_exhausted());
+    Ok(())
+}
+
+#[test]
+fn type_five_rejects_message_outside_card_area_or_transport_range() -> Result<(), Box<dyn Error>> {
+    let mut reader = type_five_reader([(0, [0xe1, 0x40, 1, 0]), (1, [3, 7, 0, 0])])?;
+    {
+        let mut card = reader.poll_type_v()?.ok_or("Type V tag absent")?;
+        assert!(matches!(
+            ndef::read_type5(&mut card),
+            Err(ndef::Error::Layout(_))
+        ));
+    }
+    reader.finish()?;
+    assert!(reader.into_transport().is_exhausted());
+
+    let mut reader = type_five_reader([
+        (0, [0xe2, 0x40, 0, 0]),
+        (1, [0, 0, 3, 0xff]),
+        (2, [3, 0xff, 4, 0]),
+    ])?;
+    {
+        let mut card = reader.poll_type_v()?.ok_or("Type V tag absent")?;
+        assert!(matches!(
+            ndef::read_type5(&mut card),
+            Err(ndef::Error::Address(1024))
+        ));
     }
     reader.finish()?;
     assert!(reader.into_transport().is_exhausted());
