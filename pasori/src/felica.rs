@@ -31,6 +31,15 @@ pub const MAX_WRITE_BLOCKS: usize = 13;
 /// FeliCa Lite-S IC code reported in the second byte of PMm.
 pub(crate) const LITE_S_IC_CODE: u8 = 0xf1;
 
+/// Systems enabled by the FeliCa Lite-S memory configuration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LiteSSystemOption {
+    /// Only the Lite-S system `88B4` is enabled.
+    LiteSOnly,
+    /// The Lite-S system `88B4` and Type 3 Tag system `12FC` are enabled.
+    Type3Enabled,
+}
+
 /// Card packet validation or a card-reported nonzero status.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CardError {
@@ -85,6 +94,12 @@ pub enum CardError {
     PursePropertyFlag(u8),
     /// A disabled value-limited purse did not return all `0xff` in its remaining fields.
     PursePropertyDisabledFields,
+    /// The selected card did not advertise the Lite-S IC type `F1`.
+    LiteSIcType(u8),
+    /// Reading the Lite-S memory configuration requires a selection of `88B4`.
+    LiteSSystem(u16),
+    /// The memory configuration returned an unrecognized `SYS_OP` value.
+    LiteSSystemOption(u8),
     /// A response belongs to a different selected identity.
     IdentityMismatch {
         /// Identity selected by the caller.
@@ -121,6 +136,9 @@ impl fmt::Display for CardError {
             Self::BlockCount(count) => {
                 write!(f, "unsupported read block count {count}")
             }
+            Self::LiteSIcType(ic) => write!(f, "card IC type {ic:02X} is not Lite-S"),
+            Self::LiteSSystem(system) => write!(f, "select Lite-S system 88B4, not {system:04X}"),
+            Self::LiteSSystemOption(option) => write!(f, "unrecognized Lite-S SYS_OP {option:02X}"),
             Self::WriteBlockCount(count) => {
                 write!(
                     f,
@@ -631,6 +649,37 @@ impl<S: Selection> Card<S> {
 
     fn idm(&self) -> Idm {
         self.selection.poll_response().idm
+    }
+
+    /// Read the Lite-S system option from the memory configuration block.
+    /// Select system `88B4` so the option can be read when Type 3 is disabled.
+    /// An enabled option does not establish that a valid NDEF mapping exists.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a selection of a different system or IC type before sending.
+    /// Returns the read failure or an unrecognized value without modifying MC.
+    pub fn lite_s_system_option(&mut self) -> Result<LiteSSystemOption, Error<S::Error>> {
+        let system = self.selection.poll_request().system();
+        if system != 0x88b4 {
+            return Err(Error::Request(CardError::LiteSSystem(system)));
+        }
+        let ic = self.selection.poll_response().pmm[1];
+        if ic != LITE_S_IC_CODE {
+            return Err(Error::Request(CardError::LiteSIcType(ic)));
+        }
+        let response = self.read_without_encryption(&[0x000b], &[BlockAddress::first(0x88)])?;
+        let [mc] = response.blocks() else {
+            return Err(Error::Response(CardError::ResponseBlockCount {
+                expected: 1,
+                actual: response.blocks().len(),
+            }));
+        };
+        match mc[3] {
+            0 => Ok(LiteSSystemOption::LiteSOnly),
+            1 => Ok(LiteSSystemOption::Type3Enabled),
+            value => Err(Error::Response(CardError::LiteSSystemOption(value))),
+        }
     }
 
     /// Read up to twelve blocks from up to sixteen unencrypted services.

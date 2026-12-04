@@ -3,7 +3,8 @@
 use felica_packet::{PollRequest, PollResponse, Selection};
 use pasori::{
     felica::{
-        self, BlockAddress, BlockWrite, Card, CardError, V2KeyVersions, ValueLimitedPurseProperty,
+        self, BlockAddress, BlockWrite, Card, CardError, LiteSSystemOption, V2KeyVersions,
+        ValueLimitedPurseProperty,
     },
     ndef::{TYPE3_POLLING, Type3Tag},
 };
@@ -39,6 +40,49 @@ fn read_blocks(first: u8, data: &[[u8; 16]]) -> Step {
     reply.extend([0, 0, count]);
     reply.extend(data.iter().flatten());
     command(0x5c, &request, &reply)
+}
+
+#[test]
+fn lite_s_system_option_reads_mc_without_needing_a_type_three_selection()
+-> Result<(), Box<dyn Error>> {
+    let request = PollRequest::new(0x88b4, 0, 0)?;
+    let mut lite_s = polling_reply();
+    lite_s[11] = 0xf1;
+    for (option, expected) in [
+        (0, Some(LiteSSystemOption::LiteSOnly)),
+        (1, Some(LiteSSystemOption::Type3Enabled)),
+        (0xff, None),
+    ] {
+        let mut mc = [0; 16];
+        mc[..5].copy_from_slice(&[0xff, 0xff, 0xff, option, 7]);
+        let mut reader = reader(vec![
+            command(0x5c, &request.encode(), &lite_s),
+            read(0x88, mc),
+        ])?;
+        let selection = reader
+            .poll_felica(request, wait().ok_or("wait")?)?
+            .ok_or("Lite-S card absent")?;
+        let result = Card::new(selection).lite_s_system_option();
+        if let Some(expected) = expected {
+            assert_eq!(result?, expected);
+        } else {
+            assert!(matches!(
+                result,
+                Err(felica::Error::Response(CardError::LiteSSystemOption(0xff)))
+            ));
+        }
+    }
+
+    let other = polling_reply();
+    let mut reader = reader(vec![command(0x5c, &request.encode(), &other)])?;
+    let selection = reader
+        .poll_felica(request, wait().ok_or("wait")?)?
+        .ok_or("card absent")?;
+    assert!(matches!(
+        Card::new(selection).lite_s_system_option(),
+        Err(felica::Error::Request(CardError::LiteSIcType(_)))
+    ));
+    Ok(())
 }
 
 #[test]
