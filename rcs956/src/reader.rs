@@ -23,7 +23,7 @@ use crate::{
 };
 use alloc::{string::String, vec, vec::Vec};
 use core::{error, fmt, mem, time::Duration};
-use felica_packet::{PacketError, PollRequest, PollResponse, Selection};
+use felica_packet::{CandidateError, PacketError, PollRequest, PollResponse, Selection};
 use iso14443::{FrameSize, iso_dep, nfca};
 
 /// Maximum card-command bytes accepted by the reader's NFC-A exchange.
@@ -71,6 +71,8 @@ pub enum Error<E> {
     /// A FeliCa reply was malformed. The packet that caused it was sent and
     /// may have taken effect.
     FelicaResponse(PacketError),
+    /// The requested Polling candidate is absent or cannot be addressed uniquely.
+    PollingCandidate(CandidateError),
     /// The requested RF wait cannot be encoded as nonzero half-ms ticks.
     Timeout(TimeoutRange),
     /// NFC-A activation data failed validation.
@@ -101,6 +103,7 @@ impl<E: fmt::Debug> fmt::Display for Error<E> {
             Self::FelicaResponse(_) => {
                 f.write_str("FeliCa response failed; the command may have taken effect")
             }
+            Self::PollingCandidate(error) => write!(f, "FeliCa candidate: {error}"),
             Self::Timeout(_) => f.write_str("invalid RF wait"),
             Self::TypeA(_) => f.write_str("invalid NFC-A activation"),
             Self::TypeB(_) => f.write_str("invalid NFC-B activation"),
@@ -117,6 +120,7 @@ impl<E: error::Error + 'static> error::Error for Error<E> {
             Self::Transaction(error) | Self::Recovery(error) => Some(error),
             Self::Configuration(error) => Some(error),
             Self::FelicaRequest(error) | Self::FelicaResponse(error) => Some(error),
+            Self::PollingCandidate(error) => Some(error),
             Self::Timeout(error) => Some(error),
             Self::TypeA(error) => Some(error),
             Self::TypeB(error) => Some(error),
@@ -877,42 +881,60 @@ impl<T: Transport> Reader<T> {
     /// Select one FeliCa card at the supplied rate. The returned card exclusively borrows
     /// this reader, so its identity cannot survive a reset/mode change through it.
     /// Unsupported Polling request data may be absent and is preserved as such.
+    /// Use [`Self::poll_felica_candidates`] to discover up to two cards.
     pub fn poll_felica(
         &mut self,
         rate: BitRate,
         request: PollRequest,
         timeout: RfTimeout,
     ) -> Result<Option<FelicaCard<'_, T>>, Error<T::Error>> {
+        self.poll_felica_up_to(1, rate, request, timeout)?
+            .map(|poll| poll.select(0))
+            .transpose()
+    }
+
+    /// Discover up to two FeliCa cards at the supplied rate. Use a multislotted
+    /// Polling request to give multiple cards independent opportunities to reply.
+    /// Returns `None` if no card replied. Call [`FelicaPoll::select`] to bind
+    /// a card protocol to one of the reported identities.
+    pub fn poll_felica_candidates(
+        &mut self,
+        rate: BitRate,
+        request: PollRequest,
+        timeout: RfTimeout,
+    ) -> Result<Option<FelicaPoll<'_, T>>, Error<T::Error>> {
+        self.poll_felica_up_to(2, rate, request, timeout)
+    }
+
+    fn poll_felica_up_to(
+        &mut self,
+        maximum: u8,
+        rate: BitRate,
+        request: PollRequest,
+        timeout: RfTimeout,
+    ) -> Result<Option<FelicaPoll<'_, T>>, Error<T::Error>> {
         self.configure_rf(RfProtocol::Felica, timeout)?;
         let poll = request.encode();
-        let mut args = vec![1, rate.selector()];
+        let mut args = vec![maximum, rate.selector()];
         args.extend_from_slice(&poll[1..]);
         let response = self.list_passive_target(&args, timeout.host_wait())?;
-        match response.as_slice() {
-            [0] => Ok(None),
-            [1, target, packet @ ..] if *target != 0 => {
-                let observation = match PollResponse::parse(packet) {
-                    Ok(observation) => observation,
-                    Err(error) => {
-                        self.require_field_cycle();
-                        return Err(Error::FelicaResponse(error));
-                    }
-                };
-                Ok(Some(FelicaCard {
-                    reader: self,
-                    request,
-                    observation,
-                    target: *target,
-                    timeout,
-                    rate,
-                    usable: true,
-                }))
-            }
-            _ => {
+        let candidates = match felica_candidates(&response, maximum) {
+            Ok(candidates) => candidates,
+            Err(error) => {
                 self.require_field_cycle();
-                Err(Error::Response("poll target count/layout"))
+                return Err(error);
             }
+        };
+        if candidates.is_empty() {
+            return Ok(None);
         }
+        Ok(Some(FelicaPoll {
+            reader: self,
+            request,
+            candidates,
+            timeout,
+            rate,
+        }))
     }
 
     /// Activate one NFC-A target at 106 kbps. UID, SAK and optional ATS are
@@ -1837,6 +1859,99 @@ fn admit_command<E>(data: &[u8], maximum: usize) -> Result<(), TargetExchangeErr
         });
     }
     Ok(())
+}
+
+fn felica_candidates<E>(response: &[u8], maximum: u8) -> Result<Vec<FelicaCandidate>, Error<E>> {
+    let layout = Error::Response("poll target count/layout");
+    let Some((&count, mut records)) = response.split_first() else {
+        return Err(layout);
+    };
+    if count > maximum {
+        return Err(layout);
+    }
+    let mut candidates: Vec<FelicaCandidate> = Vec::with_capacity(usize::from(count));
+    for _ in 0..count {
+        let Some((&target, packet_and_tail @ [length, ..])) = records.split_first() else {
+            return Err(layout);
+        };
+        if target == 0
+            || candidates
+                .iter()
+                .any(|candidate| candidate.target == target)
+        {
+            return Err(layout);
+        }
+        let Some((packet, rest)) = packet_and_tail.split_at_checked(usize::from(*length)) else {
+            return Err(layout);
+        };
+        candidates.push(FelicaCandidate {
+            target,
+            response: PollResponse::parse(packet).map_err(Error::FelicaResponse)?,
+        });
+        records = rest;
+    }
+    if !records.is_empty() {
+        return Err(layout);
+    }
+    Ok(candidates)
+}
+
+/// A FeliCa response with the target number assigned during this Polling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FelicaCandidate {
+    /// Reader-assigned number, valid only for this Polling result.
+    pub target: u8,
+    /// Identity and manufacturing parameters advertised by the card.
+    pub response: PollResponse,
+}
+
+/// The result of a Polling that discovered at least one candidate. Holds the
+/// reader borrow until the result is dropped or one candidate is selected.
+#[derive(Debug)]
+pub struct FelicaPoll<'a, T: Transport> {
+    reader: &'a mut Reader<T>,
+    request: PollRequest,
+    candidates: Vec<FelicaCandidate>,
+    timeout: RfTimeout,
+    rate: BitRate,
+}
+
+impl<'a, T: Transport> FelicaPoll<'a, T> {
+    /// Candidates in the reader's response order.
+    pub fn candidates(&self) -> &[FelicaCandidate] {
+        &self.candidates
+    }
+
+    /// Select the candidate at this zero-based index. FeliCa commands address
+    /// the card by IDm; the reader-assigned number does not route exchanges.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an invalid index or an IDm shared by two reported candidates.
+    pub fn select(self, index: usize) -> Result<FelicaCard<'a, T>, Error<T::Error>> {
+        let candidate = self
+            .candidates
+            .get(index)
+            .ok_or(Error::PollingCandidate(CandidateError::Index(index)))?;
+        let idm = candidate.response.idm;
+        if self
+            .candidates
+            .iter()
+            .enumerate()
+            .any(|(position, other)| position != index && other.response.idm == idm)
+        {
+            return Err(Error::PollingCandidate(CandidateError::DuplicateIdm(idm)));
+        }
+        Ok(FelicaCard {
+            reader: self.reader,
+            request: self.request,
+            observation: candidate.response,
+            target: candidate.target,
+            timeout: self.timeout,
+            rate: self.rate,
+            usable: true,
+        })
+    }
 }
 
 /// Selected FeliCa card whose operation authority is tied to one reader borrow.

@@ -2,7 +2,7 @@
 //!
 //! These model command/response contracts, not physical device operation.
 
-use felica_packet::{Idm, Selection as _};
+use felica_packet::{CandidateError, Idm, PollRequest, Selection as _};
 use iso14443::nfca::Selection as _;
 use rcs956::{
     felica::BitRate,
@@ -22,6 +22,106 @@ use reader_script::rcs956::{
     type_a_response, type_b_response,
 };
 use std::{error::Error, time::Duration};
+
+#[test]
+fn multiple_felica_candidates_exchange_at_the_selected_idm() -> Result<(), Box<dyn Error>> {
+    let first = [1, 2, 3, 4, 5, 6, 7, 8];
+    let second = [2, 3, 4, 5, 6, 7, 8, 9];
+    let response = [
+        &[2, 1, 18, 1][..],
+        &first,
+        &[0x11; 8],
+        &[2, 20, 1],
+        &second,
+        &[0x22; 8],
+        &[0x88, 0xb4],
+    ]
+    .concat();
+    let mut steps = initialization(&config_image());
+    steps.extend(mode_configuration());
+    steps.extend([
+        idle_receiver(),
+        command(0x4a, &[2, 1, 0, 0xff, 0xff, 1, 3], &response),
+        command(
+            0xa0,
+            &[0xc8, 0, 10, 4, 2, 3, 4, 5, 6, 7, 8, 9],
+            &[0, 11, 5, 2, 3, 4, 5, 6, 7, 8, 9, 0],
+        ),
+    ]);
+    let (script, journal) = Script::new(steps);
+    let mut reader = Reader::new(script);
+    reader.initialize()?;
+    let request = PollRequest::new(0xffff, 1, 3)?;
+    let poll = reader
+        .poll_felica_candidates(BitRate::Kbps212, request, timeout()?)?
+        .ok_or("no candidates")?;
+    let [left, right] = poll.candidates() else {
+        return Err("expected exactly two candidates".into());
+    };
+    assert_eq!(
+        (left.target, left.response.idm, left.response.request_data),
+        (1, Idm::new(first), None)
+    );
+    assert_eq!(
+        (
+            right.target,
+            right.response.idm,
+            right.response.request_data
+        ),
+        (2, Idm::new(second), Some([0x88, 0xb4]))
+    );
+    let mut card = poll.select(1)?;
+    assert_eq!(card.poll_request(), request);
+    assert_eq!(card.poll_response().idm, Idm::new(second));
+    assert_eq!(
+        card.exchange_packet(&[10, 4, 2, 3, 4, 5, 6, 7, 8, 9])?,
+        [11, 5, 2, 3, 4, 5, 6, 7, 8, 9, 0]
+    );
+    assert_eq!(journal.borrow().remaining, 0);
+    Ok(())
+}
+
+#[test]
+fn malformed_or_ambiguous_felica_candidates_cannot_be_selected() -> Result<(), Box<dyn Error>> {
+    let packet = [18, 1, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0];
+    let duplicate_idm = [&[2, 1][..], &packet, &[2], &packet].concat();
+    let duplicate_number = [&[2, 1][..], &packet, &[1], &packet].concat();
+    let truncated = [&[2, 1][..], &packet, &[2, 20, 1]].concat();
+    let trailing = [&[1, 1][..], &packet, &[0]].concat();
+    for (response, malformed) in [
+        (duplicate_number, true),
+        (truncated, true),
+        (trailing, true),
+        (duplicate_idm, false),
+    ] {
+        let mut steps = initialization(&config_image());
+        steps.extend(mode_configuration());
+        steps.extend([
+            idle_receiver(),
+            command(0x4a, &[2, 1, 0, 0xff, 0xff, 1, 3], &response),
+        ]);
+        let (script, journal) = Script::new(steps);
+        let mut reader = Reader::new(script);
+        reader.initialize()?;
+        let outcome = reader.poll_felica_candidates(
+            BitRate::Kbps212,
+            PollRequest::new(0xffff, 1, 3)?,
+            timeout()?,
+        );
+        if malformed {
+            assert!(matches!(outcome, Err(ReaderError::Response(_))));
+        } else {
+            assert!(matches!(
+                outcome?.ok_or("duplicate responses absent")?.select(1),
+                Err(ReaderError::PollingCandidate(CandidateError::DuplicateIdm(
+                    _
+                )))
+            ));
+        }
+        assert_eq!(journal.borrow().remaining, 0);
+    }
+    Ok(())
+}
 
 #[test]
 fn initialization_commits_reset_and_loads_four_distinct_banks() -> Result<(), Box<dyn Error>> {
