@@ -8,7 +8,7 @@ mod type_a_target;
 
 pub use dep::{
     DepActivation, DepError, DepFinalResponse, DepInitiator, DepLink, DepMessage, DepMode, DepPeer,
-    DepRate, DepRates, DepRequest, DepTransferCause, MAX_DEP_MESSAGE_BYTES, PassiveDepTarget,
+    DepRate, DepRates, DepRequest, DepTarget, DepTransferCause, MAX_DEP_MESSAGE_BYTES,
     PreparedDepInitiator,
 };
 pub use felica_link::{FelicaActivation, FelicaLink, FelicaListen, FelicaRole};
@@ -441,23 +441,25 @@ impl TargetWait {
     }
 }
 
-/// Firmware parameters written by command `12`. Bits 3 and 4 are fixed to
-/// one; bit 4 makes firmware send RATS while activating an ISO-DEP NFC-A
-/// card, so `4B` reports its ATS. Reset changes only the operating mode and
-/// leaves these parameters as last written.
+/// Firmware parameters written by command `12`. Reset changes the operating
+/// mode but leaves these parameters as last written.
 #[derive(Debug, Clone, Copy)]
 struct Parameters {
     node_address: bool,
     automatic_atr_response: bool,
+    automatic_rats: bool,
 }
 impl Parameters {
     const DEFAULT: Self = Self {
         node_address: false,
         automatic_atr_response: true,
+        automatic_rats: true,
     };
 
     fn byte(self) -> u8 {
-        0x18 | u8::from(self.node_address) | (u8::from(self.automatic_atr_response) << 2)
+        0x08 | u8::from(self.node_address)
+            | (u8::from(self.automatic_atr_response) << 2)
+            | (u8::from(self.automatic_rats) << 4)
     }
 }
 

@@ -2038,6 +2038,76 @@ fn failed_receiver_restart_sends_no_activation() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn active_dep_target_exchanges_at_106_and_rejects_other_activations() -> Result<(), Box<dyn Error>>
+{
+    let configuration = ab_config_image();
+    for mode in [0x01, 0x00, 0x11] {
+        let mut steps = initialization(&configuration);
+        steps.extend([
+            command(8, &[0x63, 0x0b, 0], &[0]),
+            command(0x32, &[0x82, 8, 2, 6], &[]),
+            command(0x12, &[0x08], &[]),
+            command(8, &[0x63, 1, 0x7b], &[0]),
+            command(8, &[0x63, 2, 0x80], &[0]),
+            command(8, &[0x63, 3, 0x80], &[0]),
+            command(8, &[0x63, 0x0d, 8], &[0]),
+            command(
+                0x8c,
+                &[
+                    2, 1, 1, 0x31, 0x32, 0x33, 0x40, 1, 0xfe, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36,
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, 0xfe, 0x31,
+                    0x32, 0x33, 0x34, 0x35, 0x36, 0, 0,
+                ],
+                &[
+                    mode, 17, 0xd4, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 0, 0, 0x30,
+                ],
+            ),
+        ]);
+        if mode == 0x01 {
+            steps.extend([
+                command(0x92, b"Ffm", &[0]),
+                command(0x86, &[], b"\0hello"),
+                command(0x8e, b"world", &[0x31]),
+            ]);
+            steps.extend(initialization(&configuration));
+        }
+        let (script, journal) = Script::new(steps);
+        let mut reader = Reader::new(script);
+        let result = reader.listen_active_dep(*b"123456", b"Ffm", timeout()?);
+        match mode {
+            0x01 => {
+                let mut target = result?;
+                assert_eq!(target.initiator().rate, DepRate::Kbps106);
+                let mut request = target.receive(timeout()?)?;
+                assert_eq!(request.payload(), b"hello");
+                assert!(matches!(
+                    request.respond(b"world"),
+                    Err(DepError::Transfer {
+                        cause: DepTransferCause::Status(0x31),
+                        ..
+                    })
+                ));
+                assert!(matches!(
+                    target.receive(timeout()?),
+                    Err(DepError::SessionUnavailable)
+                ));
+                target.finish()?;
+            }
+            0x00 => assert!(matches!(result, Err(DepError::Activation))),
+            _ => assert!(matches!(
+                result,
+                Err(DepError::ActivationRate {
+                    expected: DepRate::Kbps106,
+                    actual: DepRate::Kbps212
+                })
+            )),
+        }
+        assert_eq!(journal.borrow().remaining, 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn passive_dep_at_106_kbps_prepares_target_registers_and_restores_parameters()
 -> Result<(), Box<dyn Error>> {
     let configuration = ab_config_image();

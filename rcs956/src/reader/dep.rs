@@ -102,9 +102,9 @@ pub enum DepError<E> {
         /// Firmware response bytes, in reader wire order.
         firmware: [u8; 4],
     },
-    /// The candidate target profile was activated at a rate other than 212 kbps.
+    /// The reader reported an initial rate different from the required rate.
     ActivationRate {
-        /// Required initial NFC-F activation rate.
+        /// Required initial activation rate.
         expected: DepRate,
         /// Rate reported by the target activation response.
         actual: DepRate,
@@ -173,7 +173,7 @@ impl<E: fmt::Debug> fmt::Display for DepError<E> {
             ),
             Self::ActivationRate { expected, actual } => write!(
                 f,
-                "PSL-based NFC-A 106 target profile requires initial NFC-F {expected:?} activation, received {actual:?}"
+                "NFC-DEP target expected initial rate {expected:?}, received {actual:?}"
             ),
             Self::Layout => f.write_str("malformed NFC-DEP firmware response"),
             Self::Status(status) => write!(f, "NFC-DEP status {status:02X}"),
@@ -229,26 +229,26 @@ impl<E> From<Error<E>> for DepError<E> {
     }
 }
 
-/// An exclusive passive NFC-DEP target session. The reader firmware handles
+/// An exclusive NFC-DEP target session. The reader firmware handles
 /// the NFC-DEP data frames. Call [Self::finish] to leave listen mode.
 /// `finish` consumes the target even when cleanup fails.
 ///
 /// ```no_run
-/// use rcs956::{reader::PassiveDepTarget, transport::Transport};
-/// fn finish_once<T: Transport>(target: PassiveDepTarget<'_, T>) {
+/// use rcs956::{reader::DepTarget, transport::Transport};
+/// fn finish_once<T: Transport>(target: DepTarget<'_, T>) {
 ///     let _ = target.finish();
 /// }
 /// ```
 ///
 /// ```compile_fail,E0382
-/// use rcs956::{reader::PassiveDepTarget, transport::Transport};
-/// fn finish_twice<T: Transport>(target: PassiveDepTarget<'_, T>) {
+/// use rcs956::{reader::DepTarget, transport::Transport};
+/// fn finish_twice<T: Transport>(target: DepTarget<'_, T>) {
 ///     let _ = target.finish();
 ///     let _ = target.finish();
 /// }
 /// ```
 #[derive(Debug)]
-pub struct PassiveDepTarget<'a, T: Transport> {
+pub struct DepTarget<'a, T: Transport> {
     reader: &'a mut Reader<T>,
     initiator: DepInitiator,
     state: TargetState,
@@ -261,10 +261,16 @@ enum TargetState {
     Revoked,
 }
 
+#[derive(Clone, Copy)]
+enum TargetActivation {
+    Passive { expected_rate: Option<DepRate> },
+    Active106,
+}
+
 /// The current initiator request and authority to answer it once.
 #[derive(Debug)]
 pub struct DepRequest<'a, 'reader, T: Transport> {
-    target: &'a mut PassiveDepTarget<'reader, T>,
+    target: &'a mut DepTarget<'reader, T>,
     message: DepMessage,
 }
 
@@ -432,12 +438,41 @@ impl<T: Transport> Reader<T> {
         identity: [u8; 6],
         general_bytes: &[u8],
         timeout: RfTimeout,
-    ) -> Result<PassiveDepTarget<'_, T>, DepError<T::Error>> {
+    ) -> Result<DepTarget<'_, T>, DepError<T::Error>> {
         if general_bytes.len() > 47 {
             return Err(DepError::GeneralBytes(general_bytes.len()));
         }
         self.initialize()?;
-        self.listen_passive_dep_initialized(identity, general_bytes, timeout, None)
+        self.listen_dep_initialized(
+            identity,
+            general_bytes,
+            timeout,
+            TargetActivation::Passive {
+                expected_rate: None,
+            },
+        )
+    }
+
+    /// Listen for an active NFC-DEP initiator at 106 kbps and send ATR_RES
+    /// with the supplied general bytes. Both devices generate a field when
+    /// transmitting. The target accepts only active 106 kbps activations.
+    /// A failed listen after initialization begins requires reader recovery.
+    pub fn listen_active_dep(
+        &mut self,
+        identity: [u8; 6],
+        general_bytes: &[u8],
+        timeout: RfTimeout,
+    ) -> Result<DepTarget<'_, T>, DepError<T::Error>> {
+        if general_bytes.len() > 47 {
+            return Err(DepError::GeneralBytes(general_bytes.len()));
+        }
+        self.initialize()?;
+        self.listen_dep_initialized(
+            identity,
+            general_bytes,
+            timeout,
+            TargetActivation::Active106,
+        )
     }
 
     /// Listen for the candidate NFC-F 212 -> PSL -> NFC-A 106 profile.
@@ -455,7 +490,7 @@ impl<T: Transport> Reader<T> {
         identity: [u8; 6],
         general_bytes: &[u8],
         timeout: RfTimeout,
-    ) -> Result<PassiveDepTarget<'_, T>, DepError<T::Error>> {
+    ) -> Result<DepTarget<'_, T>, DepError<T::Error>> {
         if general_bytes.len() > 47 {
             return Err(DepError::GeneralBytes(general_bytes.len()));
         }
@@ -467,38 +502,47 @@ impl<T: Transport> Reader<T> {
                 firmware: info.firmware,
             });
         }
-        self.listen_passive_dep_initialized(
+        self.listen_dep_initialized(
             identity,
             general_bytes,
             timeout,
-            Some(DepRate::Kbps212),
+            TargetActivation::Passive {
+                expected_rate: Some(DepRate::Kbps212),
+            },
         )
     }
 
-    fn listen_passive_dep_initialized(
+    fn listen_dep_initialized(
         &mut self,
         identity: [u8; 6],
         general_bytes: &[u8],
         timeout: RfTimeout,
-        expected_rate: Option<DepRate>,
-    ) -> Result<PassiveDepTarget<'_, T>, DepError<T::Error>> {
+        activation: TargetActivation,
+    ) -> Result<DepTarget<'_, T>, DepError<T::Error>> {
         // Target registers and the firmware's selected mode are independent
         // of initiator RF configuration. Only a reset restores readiness.
         self.state = State::NeedsInitialization;
-        self.write_register(0x630b, 0x80)?;
-        expect_empty(self.command(
-            0x32,
-            &[0x82, RESPONSE_WAIT_INDEX, 2, RESPONSE_WAIT_INDEX],
-            SETUP_WAIT,
-        )?)?;
+        let (mode, expected_rate, rf_reception, crc_mode, sto_to) = match activation {
+            TargetActivation::Passive { expected_rate } => (
+                DepMode::Passive,
+                expected_rate,
+                0x80,
+                0xb0,
+                RESPONSE_WAIT_INDEX,
+            ),
+            TargetActivation::Active106 => (DepMode::Active, Some(DepRate::Kbps106), 0, 0x80, 6),
+        };
+        self.write_register(0x630b, rf_reception)?;
+        expect_empty(self.command(0x32, &[0x82, RESPONSE_WAIT_INDEX, 2, sto_to], SETUP_WAIT)?)?;
         // ATR_RES is sent by `92` so that it carries the caller's general bytes.
         self.set_parameters(Parameters {
             automatic_atr_response: false,
+            automatic_rats: mode == DepMode::Passive,
             ..Parameters::DEFAULT
         })?;
         self.write_register(0x6301, 0x7b)?;
-        self.write_register(0x6302, 0xb0)?;
-        self.write_register(0x6303, 0xb0)?;
+        self.write_register(0x6302, crc_mode)?;
+        self.write_register(0x6303, crc_mode)?;
         // Target reception setting; activation at 106 kbps clears it again,
         // and initialization restores it for every later role.
         self.write_register(0x630d, 0x08)?;
@@ -514,7 +558,7 @@ impl<T: Transport> Reader<T> {
         let response = self
             .command(0x8c, &parameters, timeout.host_wait())
             .map_err(DepError::Listen)?;
-        let initiator = parse_activation(&response)?;
+        let initiator = parse_activation(&response, mode)?;
         if let Some(expected) = expected_rate
             && initiator.rate != expected
         {
@@ -523,13 +567,13 @@ impl<T: Transport> Reader<T> {
                 actual: initiator.rate,
             });
         }
-        if initiator.rate == DepRate::Kbps106 {
+        if mode == DepMode::Passive && initiator.rate == DepRate::Kbps106 {
             // A passive 106 kbps target needs these registers before ATR_RES.
             self.write_register(0x630d, 0)?;
             self.write_register(0x6301, 0x3b)?;
         }
         expect_status(self.command(0x92, general_bytes, SETUP_WAIT)?)?;
-        Ok(PassiveDepTarget {
+        Ok(DepTarget {
             reader: self,
             initiator,
             state: TargetState::Waiting,
@@ -537,7 +581,7 @@ impl<T: Transport> Reader<T> {
     }
 }
 
-impl<'reader, T: Transport> PassiveDepTarget<'reader, T> {
+impl<'reader, T: Transport> DepTarget<'reader, T> {
     /// Read the peer's NFC-DEP activation attributes.
     pub fn initiator(&self) -> &DepInitiator {
         &self.initiator
@@ -884,7 +928,10 @@ fn parse_peer<E>(response: &[u8], addressed: bool) -> Result<(u8, DepPeer), DepE
     ))
 }
 
-fn parse_activation<E>(response: &[u8]) -> Result<DepInitiator, DepError<E>> {
+fn parse_activation<E>(
+    response: &[u8],
+    expected_mode: DepMode,
+) -> Result<DepInitiator, DepError<E>> {
     let [
         mode,
         length,
@@ -909,7 +956,12 @@ fn parse_activation<E>(response: &[u8]) -> Result<DepInitiator, DepError<E>> {
     else {
         return Err(DepError::Activation);
     };
-    if mode & 1 != 0
+    let mode_flag = if mode & 1 == 0 {
+        DepMode::Passive
+    } else {
+        DepMode::Active
+    };
+    if mode_flag != expected_mode
         || usize::from(*length) != response.len() - 1
         || *did > 14
         || general.len() > 48
@@ -953,22 +1005,22 @@ mod tests {
     #[test]
     fn passive_activation_rejects_active_mode_and_inconsistent_atr() {
         let mut reply = [0x20, 17, 0xd4, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 0, 0, 0];
-        assert!(parse_activation::<()>(&reply).is_ok());
+        assert!(parse_activation::<()>(&reply, DepMode::Passive).is_ok());
         reply[0] = 0x21;
         assert!(matches!(
-            parse_activation::<()>(&reply),
+            parse_activation::<()>(&reply, DepMode::Passive),
             Err(DepError::Activation)
         ));
         reply[0] = 0x20;
         reply[17] = 2;
         assert!(matches!(
-            parse_activation::<()>(&reply),
+            parse_activation::<()>(&reply, DepMode::Passive),
             Err(DepError::Activation)
         ));
         reply[17] = 0;
         reply[1] -= 1;
         assert!(matches!(
-            parse_activation::<()>(&reply),
+            parse_activation::<()>(&reply, DepMode::Passive),
             Err(DepError::Activation)
         ));
     }
